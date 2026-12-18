@@ -1,0 +1,97 @@
+name: Windows build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      build_setup:
+        description: Build and attach the Windows installer
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  windows-x64:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt
+          rustup default stable
+          rustup target add x86_64-pc-windows-msvc
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Check workspace
+        run: cargo check --workspace --locked --target x86_64-pc-windows-msvc
+
+      - name: Test shared settings
+        run: cargo test -p deskbloom-shared --locked --target x86_64-pc-windows-msvc
+
+      - name: Build release executables
+        if: github.event_name == 'pull_request' || (github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/v'))
+        run: cargo build --workspace --release --locked --target x86_64-pc-windows-msvc
+
+      - name: Build and check installer
+        if: (github.event_name == 'workflow_dispatch' && inputs.build_setup) || startsWith(github.ref, 'refs/tags/v')
+        run: ./installer/ci-build.ps1
+
+      - name: Attach installer and checksum
+        if: (github.event_name == 'workflow_dispatch' && inputs.build_setup) || startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@v4
+        with:
+          name: DeskBloom-win-x64
+          path: |
+            dist/DeskBloom-Setup.exe
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+  release:
+    needs: windows-x64
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: DeskBloom-win-x64
+          path: artifact
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NOTES: |-
+            ## DeskBloom ${{ github.ref_name }}
+
+            DeskBloom is a Rust live wallpaper studio for Windows 10 (1809+) and Windows 11 x64. This release is published from the main DeskBloom repository, which now hosts both source and installer updates.
+
+            ### Install
+            Download `DeskBloom-Setup.exe` and run it to install for the current Windows user; administrator access is not required. Choose one of the included DeskBloom shaders or import a video or shader in Studio.
+
+            Verify the download with `Get-FileHash .\DeskBloom-Setup.exe -Algorithm SHA256` and compare the result with the `DeskBloom-Setup.exe` entry in `SHA256SUMS.txt`.
+
+            ### What's New
+            - Updated the in-app updater to check releases in `parthkalumali-1/DeskBloom`.
+            - Added public install, requirements, build, bug-report, and license guidance to the project README.
+            - Preserved the MIT notice for adapted upstream code and included dependency and DirectX Shader Compiler notices.
+
+            Requires Windows 10 (1809+) or Windows 11 x64. The installer is not code-signed; Windows may show a SmartScreen prompt.
+        run: |
+          printf '%s\n' "$NOTES" > release-notes.md
+          gh release view "${{ github.ref_name }}" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
+            gh release create "${{ github.ref_name }}" --repo "$GITHUB_REPOSITORY" \
+              --title "DeskBloom ${{ github.ref_name }}" --notes-file release-notes.md
+          gh release upload "${{ github.ref_name }}" --repo "$GITHUB_REPOSITORY" --clobber \
+            artifact/DeskBloom-Setup.exe artifact/SHA256SUMS.txt
+          gh release edit "${{ github.ref_name }}" --repo "$GITHUB_REPOSITORY" --draft=false
