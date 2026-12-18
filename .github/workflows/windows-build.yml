@@ -19,9 +19,19 @@ jobs:
   windows-x64:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
+      - name: Download source snapshot
+        shell: pwsh
+        run: |
+          $archivePath = Join-Path $env:RUNNER_TEMP 'deskbloom-source.zip'
+          $extractPath = Join-Path $env:RUNNER_TEMP 'deskbloom-source'
+          $archiveUrl = "https://github.com/$env:GITHUB_REPOSITORY/archive/$env:GITHUB_SHA.zip"
+          Invoke-WebRequest -Uri $archiveUrl -OutFile $archivePath
+          Expand-Archive -LiteralPath $archivePath -DestinationPath $extractPath -Force
+          $sourceRoot = Get-ChildItem -LiteralPath $extractPath -Directory | Select-Object -First 1
+          if (-not $sourceRoot) { throw 'GitHub returned an empty DeskBloom source archive.' }
+          Get-ChildItem -LiteralPath $sourceRoot.FullName -Force | ForEach-Object {
+            Copy-Item -LiteralPath $_.FullName -Destination $env:GITHUB_WORKSPACE -Recurse -Force
+          }
 
       - name: Install Rust
         run: |
