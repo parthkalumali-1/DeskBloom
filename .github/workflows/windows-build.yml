@@ -92,11 +92,13 @@ jobs:
             Verify the download with `Get-FileHash .\DeskBloom-Setup.exe -Algorithm SHA256` and compare the result with the `DeskBloom-Setup.exe` entry in `SHA256SUMS.txt`.
 
             ### What's New
+            - Added five bundled video wallpapers that are automatically added to the library on first launch.
+            - Added a website link to the wallpaper library for more assets.
             - Updated the in-app updater to check releases in `parthkalumali-1/DeskBloom`.
             - Added public install, requirements, build, bug-report, and license guidance to the project README.
             - Preserved the MIT notice for adapted upstream code and included dependency and DirectX Shader Compiler notices.
 
-            Requires Windows 10 (1809+) or Windows 11 x64. The installer is not code-signed; Windows may show a SmartScreen prompt.
+            Requires Windows 10 (1809+) or Windows 11 x64. The installer includes five video wallpapers and is not code-signed; Windows may show a SmartScreen prompt.
         run: |
           printf '%s\n' "$NOTES" > release-notes.md
           gh release view "${{ github.ref_name }}" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \

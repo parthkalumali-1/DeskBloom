@@ -127,6 +127,21 @@ impl Studio {
             12.0,
             MUTED,
         );
+        if !shaders {
+            let link = ui
+                .put(
+                    rect(x + width - 226.0, add_y, 220.0, 34.0),
+                    egui::Label::new(
+                        RichText::new("More assets on our website")
+                            .color(Color32::from_rgb(199, 169, 255)),
+                    )
+                    .sense(Sense::click()),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if link.clicked() {
+                let _ = crate::open_social("https://deskbloom-app.vercel.app/");
+            }
+        }
 
         let y_grid = add_y + 53.0;
         let mut grid = child(

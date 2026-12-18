@@ -8,7 +8,7 @@ param(
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
 
-$maxSetupBytes = 13631488 # 13 MiB
+$maxSetupBytes = 167772160 # 160 MiB, includes the five bundled video presets.
 $dxcZipUrl = "https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.10.2611/dxc_2026_11_26.zip"
 $dxcZipSha256 = "C3A3A2AE487B80907671EB2B141749A875FE316F50DE228D1BF20EB96374F113"
 $dxcNoticesBase = "https://raw.githubusercontent.com/microsoft/DirectXShaderCompiler/v1.10.2611"
@@ -156,6 +156,18 @@ foreach ($name in $exampleShaders) {
     $baseFiles["shaders\examples\$name.hlsl"] = (Resolve-Path -LiteralPath (Join-Path $root "assets\shaders\$name.hlsl")).Path
 }
 
+$wallpaperSource = Join-Path $root "assets\wallpapers"
+$wallpaperFiles = @(Get-ChildItem -LiteralPath $wallpaperSource -File -Filter "*.mp4")
+if ($wallpaperFiles.Count -ne 5) {
+    throw "Expected exactly five bundled video wallpapers in $wallpaperSource; found $($wallpaperFiles.Count)."
+}
+$stagedWallpapers = Join-Path $stage "wallpapers"
+New-Item -ItemType Directory -Force -Path $stagedWallpapers | Out-Null
+Get-ChildItem -LiteralPath $stagedWallpapers -File -Filter "*.mp4" -ErrorAction SilentlyContinue | Remove-Item -Force
+foreach ($wallpaper in $wallpaperFiles) {
+    Copy-Item -LiteralPath $wallpaper.FullName -Destination $stagedWallpapers -Force
+}
+
 # Keep local source paths out of Rust panic messages in shipped executables,
 # and preserve static CRT linking (CARGO_ENCODED_RUSTFLAGS overrides .cargo/config.toml).
 $originalFlags = $env:CARGO_ENCODED_RUSTFLAGS
@@ -231,7 +243,7 @@ if (-not $SkipDxcBundle) {
     $sizeWithDxc = (Get-Item -LiteralPath $setupExe).Length
     Write-Host ("DeskBloom-Setup.exe (with DXC bundled): {0:N0} bytes ({1:N2} MiB)" -f $sizeWithDxc, ($sizeWithDxc / 1MB))
     if ($sizeWithDxc -gt $maxSetupBytes) {
-        Write-Warning ("Setup with DXC exceeds 13 MiB ({0} > {1} bytes). Rebuilding without bundling dxc.exe/dxcompiler.dll (using precompiled .spv + d3dcompiler_47 fallback)..." -f $sizeWithDxc, $maxSetupBytes)
+        Write-Warning ("Setup with DXC exceeds the release-size limit ({0} > {1} bytes). Rebuilding without bundling dxc.exe/dxcompiler.dll (using precompiled .spv + d3dcompiler_47 fallback)..." -f $sizeWithDxc, $maxSetupBytes)
         $builtWithoutDxc = $true
     }
 } else {
@@ -251,7 +263,7 @@ if ($builtWithoutDxc) {
 $finalSetup = Get-Item -LiteralPath $setupExe
 Write-Host ("Final DeskBloom-Setup.exe: {0:N0} bytes ({1:N2} MiB)" -f $finalSetup.Length, ($finalSetup.Length / 1MB))
 if ($finalSetup.Length -gt $maxSetupBytes) {
-    throw ("DeskBloom-Setup.exe exceeds 13 MiB limit: {0} bytes > {1} bytes" -f $finalSetup.Length, $maxSetupBytes)
+    throw ("DeskBloom-Setup.exe exceeds the release-size limit: {0} bytes > {1} bytes" -f $finalSetup.Length, $maxSetupBytes)
 }
 
 $finalSetup | Select-Object FullName, Length, LastWriteTime

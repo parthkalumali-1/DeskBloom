@@ -1,5 +1,5 @@
 #define AppName "DeskBloom"
-#define AppVersion "0.1.20"
+#define AppVersion "0.1.21"
 #define AppPublisher "Parth Kalumali"
 
 [Setup]
@@ -40,6 +40,7 @@ Name: "startup"; Description: "Start DeskBloom automatically with Windows"; Flag
 [Files]
 Source: "..\dist\DeskBloom-Release\deskbloom-daemon.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\dist\DeskBloom-Release\deskbloom-studio.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\dist\DeskBloom-Release\wallpapers\*.mp4"; DestDir: "{app}\wallpapers"; Flags: ignoreversion
 #ifdef IncludeDxc
 Source: "..\dist\DeskBloom-Release\tools\dxc\dxc.exe"; DestDir: "{app}\tools\dxc"; Flags: ignoreversion
 Source: "..\dist\DeskBloom-Release\tools\dxc\dxcompiler.dll"; DestDir: "{app}\tools\dxc"; Flags: ignoreversion

@@ -178,6 +178,9 @@ pub struct Config {
     /// Whether bundled example shaders have been seeded on initial setup.
     #[serde(default)]
     pub seeded_examples: bool,
+    /// Whether the bundled sample video wallpapers have been added to the library.
+    #[serde(default)]
+    pub seeded_wallpaper_pack: bool,
     /// Automatically check, download, and install verified GitHub updates on Studio launch.
     #[serde(default = "default_true")]
     pub auto_update: bool,
@@ -206,6 +209,7 @@ impl Default for Config {
             pause_fullscreen: true,
             pause_battery: false,
             seeded_examples: false,
+            seeded_wallpaper_pack: false,
             auto_update: true,
         }
     }

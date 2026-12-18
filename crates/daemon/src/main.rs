@@ -216,7 +216,7 @@ fn run() -> Result<()> {
                 }
             }
         })?;
-    let needs_seed = !config.seeded_examples || config_missing;
+    let needs_seed = !config.seeded_examples || !config.seeded_wallpaper_pack || config_missing;
     let existing_paths: HashSet<String> = config
         .library
         .iter()
@@ -234,8 +234,14 @@ fn run() -> Result<()> {
         let _ = thread::Builder::new()
             .name("DeskBloom seed".into())
             .spawn(move || {
-                if let Some((items, dir_present)) = seed_example_items(&existing_paths) {
-                    seed_endpoint.post(Request::SeedExamples { items, dir_present });
+                if let Some((items, shader_dir_present, wallpaper_dir_present)) =
+                    seed_example_items(&existing_paths)
+                {
+                    seed_endpoint.post(Request::SeedExamples {
+                        items,
+                        shader_dir_present,
+                        wallpaper_dir_present,
+                    });
                 }
             });
     }
@@ -284,8 +290,12 @@ fn run() -> Result<()> {
                         result.and_then(|(items, errors)| daemon.save_import(items, errors));
                     let _ = reply.send(daemon.reply(result));
                 }
-                Request::SeedExamples { items, dir_present } => {
-                    daemon.seed_examples(items, dir_present);
+                Request::SeedExamples {
+                    items,
+                    shader_dir_present,
+                    wallpaper_dir_present,
+                } => {
+                    daemon.seed_examples(items, shader_dir_present, wallpaper_dir_present);
                 }
                 Request::ProxyReady(job, result) => daemon.proxy_finished(job, result),
                 Request::Startup(enabled) => daemon.startup = enabled,
@@ -362,7 +372,8 @@ enum Request {
     Import(Result<(Vec<Wallpaper>, Vec<String>)>, PipeReply),
     SeedExamples {
         items: Vec<Wallpaper>,
-        dir_present: bool,
+        shader_dir_present: bool,
+        wallpaper_dir_present: bool,
     },
     ProxyReady(proxy::Job, std::result::Result<(), String>),
     Startup(bool),
@@ -1095,8 +1106,13 @@ impl Daemon {
         }))
     }
 
-    fn seed_examples(&mut self, items: Vec<Wallpaper>, dir_present: bool) {
-        if !dir_present && items.is_empty() {
+    fn seed_examples(
+        &mut self,
+        items: Vec<Wallpaper>,
+        shader_dir_present: bool,
+        wallpaper_dir_present: bool,
+    ) {
+        if !shader_dir_present && !wallpaper_dir_present && items.is_empty() {
             return;
         }
         let mut config = self.config.clone();
@@ -1111,7 +1127,8 @@ impl Daemon {
                 config.library.push(item);
             }
         }
-        config.seeded_examples = true;
+        config.seeded_examples |= shader_dir_present;
+        config.seeded_wallpaper_pack |= wallpaper_dir_present;
         if let Err(error) = config.save() {
             clear_thumbnails(&accepted);
             log_error(&format!("Could not save seeded example shaders: {error:#}"));
@@ -1192,7 +1209,7 @@ fn import_files(paths: Vec<PathBuf>) -> Result<(Vec<Wallpaper>, Vec<String>)> {
     Ok((items, errors))
 }
 
-fn seed_example_items(existing_paths: &HashSet<String>) -> Option<(Vec<Wallpaper>, bool)> {
+fn seed_example_items(existing_paths: &HashSet<String>) -> Option<(Vec<Wallpaper>, bool, bool)> {
     const EXAMPLES: [(&str, &str); 3] = [
         ("tidal_memory.hlsl", "Tidal Memory"),
         ("orbit_garden.hlsl", "Orbit Garden"),
@@ -1200,9 +1217,9 @@ fn seed_example_items(existing_paths: &HashSet<String>) -> Option<(Vec<Wallpaper
     ];
     let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
     let examples_dir = exe_dir.join("shaders").join("examples");
-    if !examples_dir.is_dir() {
-        return Some((Vec::new(), false));
-    }
+    let wallpaper_dir = exe_dir.join("wallpapers");
+    let shader_dir_present = examples_dir.is_dir();
+    let wallpaper_dir_present = wallpaper_dir.is_dir();
     let thumb_dir = match config_dir() {
         Ok(dir) => dir.join("thumbnails"),
         Err(error) => {
@@ -1260,7 +1277,51 @@ fn seed_example_items(existing_paths: &HashSet<String>) -> Option<(Vec<Wallpaper
             }
         }
     }
-    Some((items, true))
+    if wallpaper_dir_present {
+        match fs::read_dir(&wallpaper_dir) {
+            Ok(entries) => {
+                for entry in entries.flatten() {
+                    let candidate = entry.path();
+                    if !candidate.is_file() || !Kind::from_path(&candidate).is_ok_and(Kind::video) {
+                        continue;
+                    }
+                    if existing_paths.contains(&candidate.to_string_lossy().to_ascii_lowercase()) {
+                        continue;
+                    }
+                    let Ok(path) = validate_local_file(&candidate, Some(4 * 1024 * 1024 * 1024))
+                    else {
+                        continue;
+                    };
+                    match prepare_item_metadata(&path, &thumb_dir) {
+                        Ok((mut item, _thumbnail_temp)) => {
+                            let title = path.file_stem().unwrap_or_default().to_string_lossy();
+                            let title = title
+                                .split_once('.')
+                                .map_or(title.as_ref(), |(name, _)| name)
+                                .replace('-', " ");
+                            item.title = title
+                                .split_whitespace()
+                                .map(|word| {
+                                    let mut chars = word.chars();
+                                    chars.next().map_or_else(String::new, |first| {
+                                        first.to_uppercase().collect::<String>() + chars.as_str()
+                                    })
+                                })
+                                .collect::<Vec<_>>()
+                                .join(" ");
+                            items.push(item);
+                        }
+                        Err(error) => log_error(&format!(
+                            "Could not seed bundled wallpaper {}: {error:#}",
+                            candidate.display()
+                        )),
+                    }
+                }
+            }
+            Err(error) => log_error(&format!("Could not scan bundled wallpapers: {error}")),
+        }
+    }
+    Some((items, shader_dir_present, wallpaper_dir_present))
 }
 
 fn prepare_item_metadata(path: &Path, directory: &Path) -> Result<(Wallpaper, tempfile::TempPath)> {

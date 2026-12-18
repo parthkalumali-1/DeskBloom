@@ -48,10 +48,10 @@ foreach ($name in 'tidal_memory', 'orbit_garden', 'velvet_aurora') {
 
 $dist = Join-Path $root 'dist'
 $setup = Join-Path $dist 'DeskBloom-Setup.exe'
-$maxSetupBytes = 13631488
+$maxSetupBytes = 167772160
 $setupLength = (Get-Item -LiteralPath $setup).Length
 if ($setupLength -gt $maxSetupBytes) {
-    throw "DeskBloom-Setup.exe exceeds 13 MiB limit ($setupLength > $maxSetupBytes bytes)"
+    throw "DeskBloom-Setup.exe exceeds release-size limit ($setupLength > $maxSetupBytes bytes)"
 }
 $checksum = (Get-FileHash -LiteralPath $setup).Hash.ToLowerInvariant()
 
