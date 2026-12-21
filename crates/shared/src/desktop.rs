@@ -290,9 +290,13 @@ fn register_scheduled_task(validated_exe: &Path) -> anyhow::Result<()> {
 
 const PACKAGED_STARTUP_TASK_ID: &str = "DeskBloomDaemon";
 
+pub fn is_packaged() -> bool {
+    Package::Current().is_ok()
+}
+
 fn packaged_startup_task() -> anyhow::Result<Option<StartupTask>> {
     // Package::Current succeeds only when this process has MSIX package identity.
-    if Package::Current().is_err() {
+    if !is_packaged() {
         return Ok(None);
     }
 
