@@ -34,8 +34,6 @@ $required = @(
     'deskbloom-daemon.exe',
     'LICENSE',
     'THIRD-PARTY-NOTICES.txt',
-    'tools\dxc\dxc.exe',
-    'tools\dxc\dxcompiler.dll',
     'shaders\examples\tidal_memory.hlsl',
     'shaders\examples\tidal_memory.spv',
     'shaders\examples\orbit_garden.hlsl',
@@ -61,6 +59,38 @@ if (Test-Path -LiteralPath $packageStage) {
 New-Item -ItemType Directory -Force -Path $packageStage | Out-Null
 Get-ChildItem -LiteralPath $stageFromInstaller -Force | ForEach-Object {
     Copy-Item -LiteralPath $_.FullName -Destination $packageStage -Recurse -Force
+}
+
+# The EXE installer may omit DXC to meet its own size cap. Keep the Store
+# package feature-complete by sourcing the verified DXC toolchain downloaded
+# by ci-build.ps1 rather than inheriting that installer-specific omission.
+$dxcFromInstallerStage = Join-Path $packageStage 'tools\dxc'
+$dxcFromCi = Join-Path $env:RUNNER_TEMP 'DeskBloom-packaging\dxc'
+$dxcSource = if (Test-Path -LiteralPath (Join-Path $dxcFromInstallerStage 'dxc.exe') -PathType Leaf) {
+    $dxcFromInstallerStage
+} elseif (Test-Path -LiteralPath (Join-Path $dxcFromCi 'dxc.exe') -PathType Leaf) {
+    $dxcFromCi
+} else {
+    throw 'The verified DXC compiler was not available from the installer stage or CI download.'
+}
+if ($dxcSource -ne $dxcFromInstallerStage) {
+    New-Item -ItemType Directory -Force -Path $dxcFromInstallerStage | Out-Null
+    Get-ChildItem -LiteralPath $dxcSource -File | ForEach-Object {
+        Copy-Item -LiteralPath $_.FullName -Destination $dxcFromInstallerStage -Force
+    }
+}
+foreach ($relative in @(
+    'dxc.exe',
+    'dxcompiler.dll',
+    'LICENCE-MIT.txt',
+    'LICENSE-LLVM.txt',
+    'LICENSE-MS.txt',
+    'LICENSE.TXT',
+    'ThirdPartyNotices.txt'
+)) {
+    if (-not (Test-Path -LiteralPath (Join-Path $dxcFromInstallerStage $relative) -PathType Leaf)) {
+        throw "MSIX staging is missing DXC runtime or licensing file: $relative"
+    }
 }
 
 $assets = Join-Path $packageStage 'Assets'
