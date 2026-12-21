@@ -15,7 +15,7 @@ use interprocess::local_socket::{
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 mod desktop;
-pub use desktop::{Display, displays, dpi_awareness, set_startup, startup_enabled};
+pub use desktop::{Display, displays, dpi_awareness, is_packaged, set_startup, startup_enabled};
 pub mod playback_cache;
 pub mod shaders;
 pub mod updater;
