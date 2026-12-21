@@ -41,6 +41,6 @@ The script deliberately reuses `installer\ci-build.ps1`, which builds and verifi
 
 ## Package identity and signing
 
-The manifest uses the exact reserved Store identity and publisher from Partner Center. The generated package is intentionally unsigned for Store upload; do not replace its publisher identity or sign it with a self-signed test certificate for submission. Store-delivered packages are signed by Microsoft.
+The manifest uses the exact reserved Store identity and publisher from Partner Center. The generated package is intentionally unsigned for Store submission. Do not try to install this raw artifact locally, replace its publisher identity, or sign it with a self-signed test certificate for submission. Microsoft signs MSIX packages after they pass Store certification. If you need a separate local sideload build, it must use a test-signing identity and certificate and must not be uploaded as the Store package.
 
 The Store workflow does not publish or modify the normal EXE release workflow on `main`.
