@@ -1,6 +1,16 @@
 name: Microsoft Store MSIX
 
 on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'crates/**'
+      - 'assets/**'
+      - 'installer/**'
+      - 'packaging/msix/**'
+      - '.github/workflows/store-msix.yml'
   push:
     branches: [store-msix]
     paths:
