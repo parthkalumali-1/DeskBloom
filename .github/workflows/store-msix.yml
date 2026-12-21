@@ -69,6 +69,7 @@ jobs:
           name: DeskBloom-MSIX-x64
           path: |
             dist/DeskBloom_*.msix
+            dist/DeskBloom_*.msixupload
             dist/DeskBloom-MSIX-SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 30
