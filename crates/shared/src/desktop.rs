@@ -303,7 +303,7 @@ fn packaged_startup_task() -> anyhow::Result<Option<StartupTask>> {
     let task_id = HSTRING::from(PACKAGED_STARTUP_TASK_ID);
     let task = StartupTask::GetAsync(&task_id)
         .context("Locate the DeskBloom packaged startup task")?
-        .join()
+        .get()
         .context("Read the DeskBloom packaged startup task")?;
     Ok(Some(task))
 }
@@ -332,7 +332,7 @@ pub fn set_startup(exe: Option<&Path>) -> anyhow::Result<()> {
                 let state = task
                     .RequestEnableAsync()
                     .context("Request DeskBloom startup enablement")?
-                    .join()
+                    .get()
                     .context("Enable DeskBloom startup task")?;
                 anyhow::ensure!(
                     state == StartupTaskState::Enabled,
