@@ -18,7 +18,7 @@ use std::{
 
 use deskbloom_shared::{
     Command, Config, Reply, Snapshot, Wallpaper, append_log, config_dir, dpi_awareness, send,
-    updater, validate_thumbnail_path,
+    is_packaged, updater, validate_thumbnail_path,
 };
 use eframe::egui::{
     self, Align2, Color32, Context, Image, Rect, Stroke, StrokeKind, Ui, Vec2, ViewportCommand,
@@ -707,7 +707,7 @@ impl Studio {
                     self.snapshot = reply.snapshot;
                     if !self.auto_check_sent {
                         self.auto_check_sent = true;
-                        if auto_update {
+                        if auto_update && !is_packaged() {
                             self.trigger_update_check(false, true);
                         }
                     }
@@ -885,7 +885,7 @@ impl eframe::App for Studio {
         if !self.auto_check_sent && self.started_at.elapsed() >= Duration::from_secs(3) {
             self.auto_check_sent = true;
             let auto_update = self.snapshot.config.auto_update;
-            if auto_update {
+            if auto_update && !is_packaged() {
                 self.trigger_update_check(false, true);
             }
         }
