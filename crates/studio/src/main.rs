@@ -17,8 +17,8 @@ use std::{
 };
 
 use deskbloom_shared::{
-    Command, Config, Reply, Snapshot, Wallpaper, append_log, config_dir, dpi_awareness, send,
-    is_packaged, updater, validate_thumbnail_path,
+    Command, Config, Reply, Snapshot, Wallpaper, append_log, config_dir, dpi_awareness,
+    is_packaged, send, updater, validate_thumbnail_path,
 };
 use eframe::egui::{
     self, Align2, Color32, Context, Image, Rect, Stroke, StrokeKind, Ui, Vec2, ViewportCommand,
