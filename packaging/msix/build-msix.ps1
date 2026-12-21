@@ -159,12 +159,49 @@ if ($verifiedWallpapers.Count -ne 5) {
     throw "Generated MSIX has $($verifiedWallpapers.Count) wallpapers instead of five."
 }
 
+# Partner Center recommends an .msixupload container. It is a ZIP containing
+# the package; public symbols are optional, but without them Store crash analytics
+# will not have app symbol data.
+Add-Type -AssemblyName System.IO.Compression
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$uploadFolder = Join-Path $dist 'DeskBloom-MSIX-Upload'
+if (Test-Path -LiteralPath $uploadFolder) {
+    Remove-Item -LiteralPath $uploadFolder -Recurse -Force
+}
+New-Item -ItemType Directory -Force -Path $uploadFolder | Out-Null
+Copy-Item -LiteralPath $packagePath -Destination $uploadFolder
+$uploadPath = Join-Path $dist ([System.IO.Path]::ChangeExtension($packageName, 'msixupload'))
+if (Test-Path -LiteralPath $uploadPath) {
+    Remove-Item -LiteralPath $uploadPath -Force
+}
+[System.IO.Compression.ZipFile]::CreateFromDirectory(
+    $uploadFolder,
+    $uploadPath,
+    [System.IO.Compression.CompressionLevel]::Optimal,
+    $false
+)
+$uploadArchive = [System.IO.Compression.ZipFile]::OpenRead($uploadPath)
+try {
+    $uploadEntry = $uploadArchive.Entries | Where-Object { $_.FullName -eq $packageName }
+    if (-not $uploadEntry) {
+        throw 'The .msixupload archive does not contain the generated MSIX at its root.'
+    }
+} finally {
+    $uploadArchive.Dispose()
+}
+
 $hash = (Get-FileHash -LiteralPath $packagePath -Algorithm SHA256).Hash.ToLowerInvariant()
-"$hash *$packageName" | Set-Content -LiteralPath (Join-Path $dist 'DeskBloom-MSIX-SHA256SUMS.txt') -Encoding ascii
+$uploadHash = (Get-FileHash -LiteralPath $uploadPath -Algorithm SHA256).Hash.ToLowerInvariant()
+@(
+    "$hash *$packageName"
+    "$uploadHash *$(Split-Path -Leaf $uploadPath)"
+) | Set-Content -LiteralPath (Join-Path $dist 'DeskBloom-MSIX-SHA256SUMS.txt') -Encoding ascii
 $sizeMiB = [math]::Round((Get-Item -LiteralPath $packagePath).Length / 1MB, 2)
+$uploadMiB = [math]::Round((Get-Item -LiteralPath $uploadPath).Length / 1MB, 2)
 Write-Host ''
 Write-Host 'MSIX package generated and structurally verified:'
-Write-Host "  $packagePath"
-Write-Host "  Size: $sizeMiB MiB"
-Write-Host "  SHA-256: $hash"
-Write-Host 'Package is intentionally unsigned for Microsoft Store submission; Microsoft signs Store-delivered packages.'
+Write-Host "  MSIX:       $packagePath ($sizeMiB MiB)"
+Write-Host "  MSIXUPLOAD: $uploadPath ($uploadMiB MiB)"
+Write-Host "  SHA-256:    $hash"
+Write-Host "  SHA-256 upload: $uploadHash"
+Write-Host 'The MSIX is intentionally unsigned for Store submission; Microsoft signs Store-delivered packages.'
