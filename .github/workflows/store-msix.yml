@@ -1,0 +1,74 @@
+name: Microsoft Store MSIX
+
+on:
+  push:
+    branches: [store-msix]
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'crates/**'
+      - 'assets/**'
+      - 'installer/**'
+      - 'packaging/msix/**'
+      - '.github/workflows/store-msix.yml'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Four-part MSIX version (for example 0.1.21.0)
+        required: true
+        default: '0.1.21.0'
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build-msix:
+    runs-on: windows-latest
+    steps:
+      - name: Download source snapshot
+        shell: pwsh
+        run: |
+          $archivePath = Join-Path $env:RUNNER_TEMP 'deskbloom-source.zip'
+          $extractPath = Join-Path $env:RUNNER_TEMP 'deskbloom-source'
+          $archiveUrl = "https://github.com/$env:GITHUB_REPOSITORY/archive/$env:GITHUB_SHA.zip"
+          Invoke-WebRequest -Uri $archiveUrl -OutFile $archivePath
+          Expand-Archive -LiteralPath $archivePath -DestinationPath $extractPath -Force
+          $sourceRoot = Get-ChildItem -LiteralPath $extractPath -Directory | Select-Object -First 1
+          if (-not $sourceRoot) { throw 'GitHub returned an empty DeskBloom source archive.' }
+          Get-ChildItem -LiteralPath $sourceRoot.FullName -Force | ForEach-Object {
+            Copy-Item -LiteralPath $_.FullName -Destination $env:GITHUB_WORKSPACE -Recurse -Force
+          }
+
+      - name: Install Rust
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt
+          rustup default stable
+          rustup target add x86_64-pc-windows-msvc
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Check workspace
+        run: cargo check --workspace --locked --target x86_64-pc-windows-msvc
+
+      - name: Test shared crate
+        run: cargo test -p deskbloom-shared --locked --target x86_64-pc-windows-msvc
+
+      - name: Build Store MSIX
+        shell: pwsh
+        env:
+          MSIX_VERSION: ${{ inputs.version || '0.1.21.0' }}
+        run: |
+          ./packaging/msix/build-msix.ps1 -Version $env:MSIX_VERSION
+
+      - name: Upload MSIX artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: DeskBloom-MSIX-x64
+          path: |
+            dist/DeskBloom_*.msix
+            dist/DeskBloom-MSIX-SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 30
