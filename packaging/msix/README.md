@@ -1,0 +1,46 @@
+# Building the Microsoft Store package
+
+This folder creates the Store build separately from the existing Inno Setup EXE release.
+
+## Get the package from GitHub Actions (recommended)
+
+1. Open the [DeskBloom repository](https://github.com/parthkalumali-1/DeskBloom).
+2. Select the **store-msix** branch.
+3. Open **Actions**.
+4. Choose **Microsoft Store MSIX**.
+5. Click **Run workflow**, keep version **0.1.21.0**, and start the run. A push to the `store-msix` branch also starts this workflow automatically when packaging-related files change.
+6. Wait until the run has a green check mark, open that run, scroll to **Artifacts**, and download **DeskBloom-MSIX-x64**.
+7. Extract the downloaded ZIP. It contains:
+   - `DeskBloom_0.1.21.0_x64.msix` — the direct app package.
+   - `DeskBloom_0.1.21.0_x64.msixupload` — a Store-upload ZIP containing that MSIX.
+   - `DeskBloom-MSIX-SHA256SUMS.txt` — checksums for both files.
+
+**Upload recommendation:** In Partner Center, open DeskBloom > the draft submission > **Packages**. Upload `.msixupload` (recommended by Microsoft) or the direct `.msix` package. The upload file contains the package but does not include an .appxsym public-symbol file, so Partner Center crash analytics will not have app symbols for this build.
+
+## Verify the downloaded file
+
+In PowerShell, change to the extracted folder and run:
+
+```powershell
+Get-FileHash .\DeskBloom_0.1.21.0_x64.msix -Algorithm SHA256
+Get-FileHash .\DeskBloom_0.1.21.0_x64.msixupload -Algorithm SHA256
+Get-Content .\DeskBloom-MSIX-SHA256SUMS.txt
+```
+
+Compare each hash with the matching line in the checksum file.
+
+## Build manually on Windows
+
+Use a Windows machine with the Rust MSVC toolchain, Windows 10/11 SDK (including MakeAppx.exe), and the Inno Setup dependency used by the existing CI build. From the repository root, run:
+
+```powershell
+.\packaging\msix\build-msix.ps1 -Version 0.1.21.0
+```
+
+The script deliberately reuses `installer\ci-build.ps1`, which builds and verifies the existing EXE installer by installing and uninstalling it. For that reason, **the GitHub Actions route is safer on a machine that already has DeskBloom installed**.
+
+## Package identity and signing
+
+The manifest uses the exact reserved Store identity and publisher from Partner Center. The generated package is intentionally unsigned for Store upload; do not replace its publisher identity or sign it with a self-signed test certificate for submission. Store-delivered packages are signed by Microsoft.
+
+The Store workflow does not publish or modify the normal EXE release workflow on `main`.
