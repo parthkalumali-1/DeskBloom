@@ -84,12 +84,14 @@ do {
 } until ($config.registered_builtins -or (Get-Date) -gt $deadline)
 Write-Host ($config | ConvertTo-Json -Depth 8)
 
-Assert ($config.registered_builtins.Count -eq 3) 'the new daemon migrated the library'
+Assert ($config.registered_builtins.Count -eq 8) 'the new daemon migrated the library'
 Assert ((@(Get-ChildItem (Join-Path $app 'wallpapers') -File).Name -join ',') -eq 'my-own.mp4') 'only the user''s own file is left in the wallpapers folder'
 Assert (-not (Test-Path (Join-Path $app 'shaders'))) 'old shader files are gone'
 Assert (-not (Get-ChildItem $cache -Filter '*.mp4')) 'converted copies are gone'
-Assert (($config.library.id -join ',') -eq 'deskbloom-orbit-garden,own-1') 'library keeps the shader and the user''s video'
-Assert ($config.library[0].title -eq 'My renamed shader' -and $config.library[0].favorite) 'the shader keeps its name and favorite mark'
+$expected = 'deskbloom-quiet-valley,deskbloom-resonance,deskbloom-emberfield,deskbloom-polar-veil,deskbloom-neon-current,deskbloom-orbit-garden,own-1'
+Assert (($config.library.id -join ',') -eq $expected) 'library keeps the shader and the user''s video and gains the interactive wallpapers'
+$shader = $config.library | Where-Object id -eq 'deskbloom-orbit-garden'
+Assert ($shader.title -eq 'My renamed shader' -and $shader.favorite) 'the shader keeps its name and favorite mark'
 Assert ($config.current -eq 'deskbloom-orbit-garden') 'the video is replaced by a built-in shader'
 Assert ($config.assignments.'display-a' -eq 'deskbloom-orbit-garden' -and $config.assignments.'display-b' -eq 'own-1') 'display choices are kept'
 Assert ($config.notice) 'Studio has a notice to show'

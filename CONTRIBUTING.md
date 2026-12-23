@@ -4,7 +4,7 @@ Thanks for helping improve DeskBloom. The project currently targets Windows x64 
 
 Before opening a pull request:
 
-1. Fresh installs seed the three original DeskBloom shaders (`Tidal Memory`, `Orbit Garden`, and `Velvet Aurora`) into the library once. Do not add unapproved wallpaper samples or shader presets.
+1. DeskBloom offers its original built-in shaders to each library once: `Tidal Memory`, `Orbit Garden`, and `Velvet Aurora`, plus the interactive `Quiet Valley`, `Resonance`, `Emberfield`, `Polar Veil`, and `Neon Current`. Do not add unapproved wallpaper samples or shader presets.
 2. Keep playback and the tray in the daemon. Studio stays a separate process and sends changes over the shared named pipe.
 3. Validate imported media and shaders before replacing the active wallpaper.
 4. Keep generated branding reproducible from `assets/brand/deskbloom_mark.svg`.

@@ -48,6 +48,10 @@ jobs:
       - name: Test shared settings
         run: cargo test -p deskbloom-shared --locked --target x86_64-pc-windows-msvc
 
+      - name: Test the wallpaper engine
+        # Also draws every built-in wallpaper; the output shows the graphics adapter used.
+        run: cargo test -p deskbloom-daemon --locked --target x86_64-pc-windows-msvc -- --nocapture
+
       - name: Build release executables
         if: github.event_name == 'pull_request' || (github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/v'))
         run: cargo build --workspace --release --locked --target x86_64-pc-windows-msvc
@@ -93,6 +97,8 @@ jobs:
 
             ### What's New
             - Much smaller installer. The five bundled video wallpapers are no longer included, and updating removes them; displays that used one switch to a built-in shader. Your own wallpapers are not affected.
+            - Five new interactive wallpapers: Quiet Valley, Resonance, Emberfield, Polar Veil, and Neon Current. They react to your mouse, and all except Quiet Valley can move with the audio your PC is playing. Audio reactions are off until you turn them on and never use the microphone.
+            - New Effects controls in Studio for each interactive wallpaper, and one switch in Settings to turn all reactions off.
             - The three original DeskBloom shaders are now built into the app.
             - A missing or damaged wallpaper no longer stops playback on your other displays, and Next skips it.
 
