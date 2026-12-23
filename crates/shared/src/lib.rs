@@ -1406,7 +1406,7 @@ mod tests {
     }
 
     #[test]
-    fn migration_restores_a_builtin_when_a_removed_video_was_showing() {
+    fn migration_shows_a_new_builtin_when_a_removed_video_was_showing() {
         let mut config = Config {
             seeded_examples: true,
             current: "video".into(),
@@ -1418,9 +1418,10 @@ mod tests {
             ..Default::default()
         };
         config.migrate_bundled(Some(Path::new(r"C:\App")));
-        assert_eq!(config.current, "deskbloom-tidal-memory");
+        // The user removed the three examples earlier, so they are not used.
+        assert_eq!(config.current, "deskbloom-quiet-valley");
         let added = BUILTINS.iter().filter(|b| b.inputs.reactive).count();
-        assert_eq!(config.library.len(), added + 1);
+        assert_eq!(config.library.len(), added);
     }
 
     #[test]
