@@ -10,7 +10,8 @@ use std::{
 
 use deskbloom_shared::{
     Kind, Scaling, Snapshot, Wallpaper,
-    builtins::Builtin,
+    builtins::{Builtin, BuiltinCode},
+    reactive::{AudioFrame, PointerSample, REACTIVE_BYTES, REACTIVE_FLOATS, Reactive, fold_clock},
     shaders::{
         MAX_SHADER_BYTES, VERTEX, VERTEX_HLSL, compile_hlsl, find_precompiled_spirv, read_hlsl,
         uniforms, validate_wgsl_source,
@@ -68,6 +69,8 @@ pub struct Preview {
     pipeline_cache: HashMap<String, (CacheKey, Arc<Pipeline>, Instant)>,
     video: Option<VideoPreview>,
     start: Instant,
+    reactive: Reactive,
+    reactive_at: Instant,
     hovered: bool,
     started: bool,
     worker: Option<JoinHandle<()>>,
@@ -83,6 +86,8 @@ impl Preview {
             pipeline_cache: HashMap::new(),
             video: None,
             start: Instant::now(),
+            reactive: Reactive::default(),
+            reactive_at: Instant::now(),
             hovered: false,
             started: false,
             worker: None,
@@ -134,6 +139,7 @@ impl Preview {
             self.clear();
             self.selected.clone_from(&item.id);
             self.start = Instant::now();
+            self.reactive = Reactive::default();
         }
         self.hovered = true;
         if let Some(video) = &self.video {
@@ -147,7 +153,7 @@ impl Preview {
                     .is_some_and(|preview| preview.paint(ui, rect, radius));
             }
             if let Some(pipeline) = self.pipeline.clone() {
-                paint_shader(ui, rect, item, snapshot, &self.start, pipeline);
+                self.paint_shader(ui, rect, item, snapshot, pipeline);
                 return true;
             }
             return false;
@@ -226,61 +232,99 @@ impl Preview {
         let Some(pipeline) = self.pipeline.clone() else {
             return false;
         };
-        paint_shader(ui, rect, item, snapshot, &self.start, pipeline);
+        self.paint_shader(ui, rect, item, snapshot, pipeline);
         ui.ctx().request_repaint_after(SHADER_REPAINT_INTERVAL);
         true
     }
-}
 
-fn paint_shader(
-    ui: &Ui,
-    rect: Rect,
-    item: &Wallpaper,
-    snapshot: &Snapshot,
-    start: &Instant,
-    pipeline: Arc<Pipeline>,
-) {
-    let scale = ui.ctx().pixels_per_point();
-    let pointer = ui.input(|i| i.pointer.hover_pos());
-    let inside = pointer.is_some_and(|position| rect.contains(position));
-    let mouse = pointer.map_or([0.0, 0.0], |position| {
-        [
-            (position.x - rect.left()) / rect.width().max(1.0),
-            (position.y - rect.top()) / rect.height().max(1.0),
-        ]
-    });
-    let config = &snapshot.config;
-    let data = uniforms(
-        [
-            (rect.width() * scale).round() as u32,
-            (rect.height() * scale).round() as u32,
-        ],
-        start.elapsed().as_secs_f32() * config.shader_speed,
-        config.shader_color,
-        snapshot.telemetry.audio,
-        [
-            mouse[0],
-            mouse[1],
-            ui.input(|i| i.pointer.primary_down()) as u8 as f32,
-            inside as u8 as f32,
-        ],
-        Scaling::Fill,
-        item.width as f32 / item.height.max(1) as f32,
-    );
-    ui.painter()
-        .add(Callback::new_paint_callback(rect, Draw { pipeline, data }));
+    fn paint_shader(
+        &mut self,
+        ui: &Ui,
+        rect: Rect,
+        item: &Wallpaper,
+        snapshot: &Snapshot,
+        pipeline: Arc<Pipeline>,
+    ) {
+        let scale = ui.ctx().pixels_per_point();
+        let pointer = ui.input(|i| i.pointer.hover_pos());
+        let sample = PointerSample {
+            position: pointer.map_or([0.0; 2], |position| {
+                [
+                    (position.x - rect.left()) / rect.width().max(1.0),
+                    (position.y - rect.top()) / rect.height().max(1.0),
+                ]
+            }),
+            active: pointer.is_some_and(|position| rect.contains(position)),
+            pressed: ui.input(|i| i.pointer.primary_down()),
+        };
+        let config = &snapshot.config;
+        let seconds = self.start.elapsed().as_secs_f32();
+        let reactive = pipeline.reactive.is_some().then(|| {
+            let (effects, inputs) = (item.effects(), item.inputs());
+            let step = self.reactive_at.elapsed().as_secs_f32();
+            self.reactive_at = Instant::now();
+            // Previews play made-up music: they show the effect without listening.
+            let audio = AudioFrame::demo(seconds);
+            self.reactive.advance(
+                step,
+                (config.interactive && inputs.mouse && effects.mouse).then_some(sample),
+                (config.interactive && inputs.audio && effects.audio).then_some(&audio),
+                &effects,
+                config.shader_speed * effects.speed,
+            );
+            self.reactive
+                .uniforms(&effects, effects.quality.detail(1.0))
+        });
+        let (mouse, audio) = config.reactions(item);
+        let data = uniforms(
+            [
+                (rect.width() * scale).round() as u32,
+                (rect.height() * scale).round() as u32,
+            ],
+            fold_clock(f64::from(seconds * config.shader_speed)),
+            config.shader_color,
+            if audio {
+                snapshot.telemetry.audio
+            } else {
+                [0.0; 4]
+            },
+            if mouse {
+                [
+                    sample.position[0],
+                    sample.position[1],
+                    f32::from(sample.pressed),
+                    f32::from(sample.active),
+                ]
+            } else {
+                [0.0; 4]
+            },
+            Scaling::Fill,
+            item.width as f32 / item.height.max(1) as f32,
+        );
+        ui.painter().add(Callback::new_paint_callback(
+            rect,
+            Draw {
+                pipeline,
+                data,
+                reactive,
+            },
+        ));
+    }
 }
 
 enum PreviewCode {
-    Wgsl(String),
+    Wgsl(Cow<'static, str>),
     SpirV(Vec<u32>),
     Hlsl(String),
 }
 
 fn compile_preview_pipeline(gpu: &RenderState, item: &Wallpaper) -> Option<Pipeline> {
     if item.kind.builtin() {
-        let words = Builtin::find(&item.id)?.spirv()?;
-        return Pipeline::new(gpu, &PreviewCode::SpirV(words));
+        let code = match Builtin::find(&item.id)?.code()? {
+            BuiltinCode::Spirv(words) => PreviewCode::SpirV(words),
+            BuiltinCode::Wgsl(source) => PreviewCode::Wgsl(source.into()),
+        };
+        return Pipeline::new(gpu, &code, item.inputs().reactive);
     }
     let path = validate_local_file(item.path.as_deref()?, Some(MAX_SHADER_BYTES)).ok()?;
     let allow_passthrough = gpu
@@ -290,7 +334,7 @@ fn compile_preview_pipeline(gpu: &RenderState, item: &Wallpaper) -> Option<Pipel
     let code = if item.kind == Kind::Wgsl {
         let source = fs::read_to_string(&path).ok()?;
         validate_wgsl_source(&source).ok()?;
-        PreviewCode::Wgsl(source)
+        PreviewCode::Wgsl(source.into())
     } else {
         let source = read_hlsl(&path).ok()?;
         if let Some(words) = find_precompiled_spirv(&path) {
@@ -303,17 +347,18 @@ fn compile_preview_pipeline(gpu: &RenderState, item: &Wallpaper) -> Option<Pipel
             return None;
         }
     };
-    Pipeline::new(gpu, &code)
+    Pipeline::new(gpu, &code, false)
 }
 
 struct Pipeline {
     shader: RenderPipeline,
     group: BindGroup,
     uniform: Buffer,
+    reactive: Option<Buffer>,
 }
 
 impl Pipeline {
-    fn new(gpu: &RenderState, code: &PreviewCode) -> Option<Self> {
+    fn new(gpu: &RenderState, code: &PreviewCode, reactive: bool) -> Option<Self> {
         let device = &gpu.device;
         let validation = device.push_error_scope(ErrorFilter::Validation);
         let (vertex, fragment) = match code {
@@ -373,26 +418,43 @@ impl Pipeline {
             usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let reactive = reactive.then(|| {
+            device.create_buffer(&BufferDescriptor {
+                label: Some("Preview reactive uniforms"),
+                size: REACTIVE_BYTES,
+                usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        });
+        let buffers: Vec<(u32, &Buffer)> = (0..)
+            .zip(std::iter::once(&uniform).chain(&reactive))
+            .collect();
         let bindings = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
             label: None,
-            entries: &[BindGroupLayoutEntry {
-                binding: 0,
-                visibility: ShaderStages::FRAGMENT,
-                count: None,
-                ty: BindingType::Buffer {
-                    ty: BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: BufferSize::new(80),
-                },
-            }],
+            entries: &buffers
+                .iter()
+                .map(|(binding, buffer)| BindGroupLayoutEntry {
+                    binding: *binding,
+                    visibility: ShaderStages::FRAGMENT,
+                    count: None,
+                    ty: BindingType::Buffer {
+                        ty: BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: BufferSize::new(buffer.size()),
+                    },
+                })
+                .collect::<Vec<_>>(),
         });
         let group = device.create_bind_group(&BindGroupDescriptor {
             label: None,
             layout: &bindings,
-            entries: &[BindGroupEntry {
-                binding: 0,
-                resource: uniform.as_entire_binding(),
-            }],
+            entries: &buffers
+                .iter()
+                .map(|(binding, buffer)| BindGroupEntry {
+                    binding: *binding,
+                    resource: buffer.as_entire_binding(),
+                })
+                .collect::<Vec<_>>(),
         });
         let layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
             label: None,
@@ -426,6 +488,7 @@ impl Pipeline {
                 shader,
                 group,
                 uniform,
+                reactive,
             })
     }
 }
@@ -433,6 +496,7 @@ impl Pipeline {
 struct Draw {
     pipeline: Arc<Pipeline>,
     data: [f32; 20],
+    reactive: Option<[f32; REACTIVE_FLOATS]>,
 }
 
 impl CallbackTrait for Draw {
@@ -445,6 +509,9 @@ impl CallbackTrait for Draw {
         _: &mut CallbackResources,
     ) -> Vec<CommandBuffer> {
         queue.write_buffer(&self.pipeline.uniform, 0, bytemuck::cast_slice(&self.data));
+        if let (Some(buffer), Some(values)) = (&self.pipeline.reactive, &self.reactive) {
+            queue.write_buffer(buffer, 0, bytemuck::cast_slice(values));
+        }
         Vec::new()
     }
 

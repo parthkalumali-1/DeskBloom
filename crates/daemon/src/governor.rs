@@ -54,6 +54,8 @@ const HOLD_POLL_INTERVAL: Duration = Duration::from_millis(250);
 pub struct Governor {
     /// Multiplier applied to the configured FPS; 1.0 is the full rate.
     scale: f32,
+    /// Render size and detail for reactive wallpapers on automatic quality.
+    detail: f32,
     #[allow(clippy::option_option)]
     last_adjust: Option<Instant>,
     last_hold_check: Option<Instant>,
@@ -73,6 +75,7 @@ impl Governor {
     pub fn new() -> Self {
         Self {
             scale: 1.0,
+            detail: 1.0,
             last_adjust: Some(Instant::now()),
             last_hold_check: None,
             fullscreen: false,
@@ -85,9 +88,20 @@ impl Governor {
         self.scale
     }
 
+    pub fn detail(&self) -> f32 {
+        self.detail
+    }
+
     /// Watch GPU load and present cost; step the frame rate down under
-    /// pressure and back up when the machine is idle.
-    pub fn feed(&mut self, gpu_busy: Option<f64>, frame_cost: Duration, frame_period: Duration) {
+    /// pressure and back up when the machine is idle. While a wallpaper that
+    /// can lower its own detail is showing, do that first and sooner.
+    pub fn feed(
+        &mut self,
+        gpu_busy: Option<f64>,
+        frame_cost: Duration,
+        frame_period: Duration,
+        adjustable: bool,
+    ) {
         let Some(last) = self.last_adjust else {
             self.last_adjust = Some(Instant::now());
             return;
@@ -99,11 +113,23 @@ impl Governor {
         // 45% for a background wallpaper is excessive.
         let stressed = gpu_busy.is_some_and(|gpu| gpu > 45.0) || frame_cost > frame_period * 2;
         let idle = gpu_busy.is_none_or(|gpu| gpu < 20.0) && frame_cost < frame_period;
-        if stressed && self.scale > FLOOR {
+        let busy = stressed || gpu_busy.is_some_and(|gpu| gpu > 30.0);
+        if adjustable && busy && self.detail > 0.5 {
+            self.detail -= 0.25;
+            self.last_adjust = Some(Instant::now());
+        } else if stressed && self.scale > FLOOR {
             self.scale = (self.scale / 2.0).max(FLOOR);
             self.last_adjust = Some(Instant::now());
         } else if idle && self.scale < 1.0 && last.elapsed() >= Duration::from_secs(5) {
             self.scale = (self.scale * 2.0).min(1.0);
+            self.last_adjust = Some(Instant::now());
+        } else if self.detail < 1.0
+            && gpu_busy.is_none_or(|gpu| gpu < 12.0)
+            && frame_cost < frame_period
+            && last.elapsed() >= Duration::from_secs(20)
+        {
+            // Far enough below the limit that the next step cannot cross it.
+            self.detail += 0.25;
             self.last_adjust = Some(Instant::now());
         }
     }
@@ -229,7 +255,7 @@ pub(crate) fn is_hwnd_occluded(wallpaper_hwnd: HWND) -> bool {
     }
 }
 
-fn is_desktop_shell_window(hwnd: HWND) -> bool {
+pub(crate) fn is_desktop_shell_window(hwnd: HWND) -> bool {
     let mut buf = [0u16; 64];
     // SAFETY: `buf` is a writable stack buffer of length 64.
     let len = unsafe { GetClassNameW(hwnd, &mut buf) } as usize;

@@ -11,7 +11,11 @@ use std::{
 use anyhow::{Context, Result, bail};
 use deskbloom_shared::{
     Config, Kind, Scaling, Wallpaper,
-    builtins::Builtin,
+    builtins::{Builtin, BuiltinCode},
+    reactive::{
+        Effects, PointerSample, Quality, REACTIVE_BYTES, REACTIVE_FLOATS, Reactive,
+        display_position, fold_clock,
+    },
     shaders::{
         MAX_SHADER_BYTES, VERTEX, VERTEX_HLSL, compile_hlsl, find_precompiled_spirv, read_hlsl,
         uniforms, validate_wgsl_source,
@@ -25,21 +29,21 @@ use wgpu::*;
 use windows::Win32::{
     Foundation::{HWND, POINT},
     UI::{
-        Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON},
+        Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON},
         WindowsAndMessaging::{
-            GWL_EXSTYLE, GetCursorPos, GetWindowLongPtrW, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-            SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos,
-            WS_EX_NOREDIRECTIONBITMAP,
+            GA_ROOT, GWL_EXSTYLE, GetAncestor, GetCursorPos, GetSystemMetrics, GetWindowLongPtrW,
+            SM_SWAPBUTTON, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+            SetWindowLongPtrW, SetWindowPos, WS_EX_NOREDIRECTIONBITMAP, WindowFromPoint,
         },
     },
 };
 
-use crate::{governor, shell::Bounds};
+use crate::{governor, shell::Bounds, spectrum::Analysis};
 
 const OCCLUSION_POLL_INTERVAL: Duration = Duration::from_millis(300);
 
 enum Code {
-    Wgsl(String),
+    Wgsl(Cow<'static, str>),
     SpirV(Vec<u32>),
     Hlsl(String),
 }
@@ -48,8 +52,11 @@ impl Code {
     fn read(item: &Wallpaper, allow_passthrough: bool) -> Result<Self> {
         if item.kind.builtin() {
             return Builtin::find(&item.id)
-                .and_then(Builtin::spirv)
-                .map(Self::SpirV)
+                .and_then(Builtin::code)
+                .map(|code| match code {
+                    BuiltinCode::Spirv(words) => Self::SpirV(words),
+                    BuiltinCode::Wgsl(source) => Self::Wgsl(source.into()),
+                })
                 .context("This built-in shader is not part of this DeskBloom version");
         }
         let path = item
@@ -60,7 +67,7 @@ impl Code {
         if item.kind == Kind::Wgsl {
             let source = fs::read_to_string(&path).context("Shader file must be valid UTF-8")?;
             validate_wgsl_source(&source)?;
-            return Ok(Self::Wgsl(source));
+            return Ok(Self::Wgsl(source.into()));
         }
         let source = read_hlsl(&path)?;
         if let Some(words) = find_precompiled_spirv(&path) {
@@ -151,8 +158,12 @@ impl Gpu {
 pub struct Shader {
     pipeline: RenderPipeline,
     uniforms: Buffer,
+    reactive: Option<Buffer>,
     group: BindGroup,
 }
+
+/// Values for one frame; the second block exists only for reactive built-ins.
+type FrameData = ([f32; 20], Option<[f32; REACTIVE_FLOATS]>);
 
 impl Shader {
     fn new(gpu: &Gpu, item: &Wallpaper, format: TextureFormat) -> Result<Self> {
@@ -217,26 +228,42 @@ impl Shader {
             usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let reactive = item.inputs().reactive.then(|| {
+            d.create_buffer(&BufferDescriptor {
+                label: Some("Reactive uniforms"),
+                size: REACTIVE_BYTES,
+                usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        });
+        let buffers: Vec<&Buffer> = std::iter::once(&uniforms).chain(&reactive).collect();
+        let bindings: Vec<_> = (0..).zip(&buffers).collect();
         let layout = d.create_bind_group_layout(&BindGroupLayoutDescriptor {
             label: None,
-            entries: &[BindGroupLayoutEntry {
-                binding: 0,
-                visibility: ShaderStages::FRAGMENT,
-                ty: BindingType::Buffer {
-                    ty: BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: BufferSize::new(80),
-                },
-                count: None,
-            }],
+            entries: &bindings
+                .iter()
+                .map(|(binding, buffer)| BindGroupLayoutEntry {
+                    binding: *binding,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Buffer {
+                        ty: BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: BufferSize::new(buffer.size()),
+                    },
+                    count: None,
+                })
+                .collect::<Vec<_>>(),
         });
         let group = d.create_bind_group(&BindGroupDescriptor {
             label: None,
             layout: &layout,
-            entries: &[BindGroupEntry {
-                binding: 0,
-                resource: uniforms.as_entire_binding(),
-            }],
+            entries: &bindings
+                .iter()
+                .map(|(binding, buffer)| BindGroupEntry {
+                    binding: *binding,
+                    resource: buffer.as_entire_binding(),
+                })
+                .collect::<Vec<_>>(),
         });
         let pipeline_layout = d.create_pipeline_layout(&PipelineLayoutDescriptor {
             label: None,
@@ -270,13 +297,18 @@ impl Shader {
         Ok(Self {
             pipeline,
             uniforms,
+            reactive,
             group,
         })
     }
 
-    fn draw(&self, gpu: &Gpu, target: &Texture, data: [f32; 20], encoder: &mut CommandEncoder) {
+    fn draw(&self, gpu: &Gpu, target: &Texture, data: &FrameData, encoder: &mut CommandEncoder) {
         gpu.queue
-            .write_buffer(&self.uniforms, 0, bytemuck::cast_slice(&data));
+            .write_buffer(&self.uniforms, 0, bytemuck::cast_slice(&data.0));
+        if let (Some(buffer), Some(values)) = (&self.reactive, &data.1) {
+            gpu.queue
+                .write_buffer(buffer, 0, bytemuck::cast_slice(values));
+        }
         let view = target.create_view(&TextureViewDescriptor::default());
         let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
             color_attachments: &[Some(RenderPassColorAttachment {
@@ -302,7 +334,15 @@ pub struct DesktopShader {
     surface_config: SurfaceConfiguration,
     shader: Shader,
     gpu: Arc<Gpu>,
-    started: Instant,
+    id: String,
+    builtin: bool,
+    /// Size of the swapchain at full detail.
+    full_size: (u32, u32),
+    /// DX12 stretches a smaller swapchain over the window; others do not.
+    scalable: bool,
+    clock: f64,
+    last_draw: Instant,
+    reactive: Option<Reactive>,
     source_aspect: f32,
     origin: [i32; 2],
     window_size: [u32; 2],
@@ -411,28 +451,50 @@ impl DesktopShader {
         if caps.alpha_modes.contains(&CompositeAlphaMode::Opaque) {
             surface_config.alpha_mode = CompositeAlphaMode::Opaque;
         }
+        // Reactive built-ins write display-ready colours, so an sRGB surface
+        // would brighten them a second time.
+        let linear = surface_config.format.remove_srgb_suffix();
+        let reactive = item.inputs().reactive;
+        if reactive && caps.formats.contains(&linear) {
+            surface_config.format = linear;
+        }
         surface_config.desired_maximum_frame_latency = 1;
         surface_config.present_mode = PresentMode::Fifo;
         surface.configure(&gpu.device, &surface_config);
         let shader = Shader::new(&gpu, item, surface_config.format)?;
-        let desktop = Self {
+        let mut desktop = Self {
             hwnd: hwnd_raw,
             surface,
             surface_config,
             shader,
             gpu: gpu.clone(),
-            started: Instant::now(),
+            id: item.id.clone(),
+            builtin: item.kind.builtin(),
+            full_size: (render_w, render_h),
+            scalable: info.backend == Backend::Dx12,
+            clock: 0.0,
+            last_draw: Instant::now(),
+            reactive: reactive.then(Reactive::default),
             source_aspect: item.width as f32 / item.height.max(1) as f32,
             origin: [bounds.x, bounds.y],
             window_size: [bounds.width.max(1), bounds.height.max(1)],
             occlusion: Cell::new((Instant::now() - OCCLUSION_POLL_INTERVAL, false)),
         };
         // Present frame 0 before ShowWindow so newly attached surfaces never flash blank.
-        desktop.draw_inner(&Config::default(), [0.0; 4], false)?;
+        desktop.present(&Config::default(), &Inputs::default(), 1.0)?;
         Ok((desktop, gpu))
     }
 
-    fn is_occluded(&self) -> bool {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// Whether the pointer recently moved over this reactive wallpaper.
+    pub fn pointer_moving(&self) -> bool {
+        self.reactive.as_ref().is_some_and(Reactive::pointer_moving)
+    }
+
+    pub fn is_occluded(&self) -> bool {
         let (last_at, last_val) = self.occlusion.get();
         if last_at.elapsed() < OCCLUSION_POLL_INTERVAL {
             return last_val;
@@ -442,17 +504,38 @@ impl DesktopShader {
         occluded
     }
 
-    pub fn draw(&self, config: &Config, audio: [f32; 4]) -> Result<()> {
-        self.draw_inner(config, audio, true)
+    /// Returns `false` without drawing while other windows hide the wallpaper.
+    pub fn draw(&mut self, config: &Config, inputs: &Inputs, detail: f32) -> Result<bool> {
+        if self.surface_config.width == 0 || self.surface_config.height == 0 || self.is_occluded() {
+            return Ok(false);
+        }
+        self.present(config, inputs, detail).map(|()| true)
     }
 
-    fn draw_inner(&self, config: &Config, audio: [f32; 4], check_occlusion: bool) -> Result<()> {
-        if self.surface_config.width == 0
-            || self.surface_config.height == 0
-            || (check_occlusion && self.is_occluded())
+    fn set_detail(&mut self, detail: f32) {
+        let scaled = |size: u32| ((size as f32 * detail).round() as u32).max(1);
+        let (width, height) = (scaled(self.full_size.0), scaled(self.full_size.1));
+        if self.scalable
+            && (self.surface_config.width, self.surface_config.height) != (width, height)
         {
-            return Ok(());
+            self.surface_config.width = width;
+            self.surface_config.height = height;
+            self.surface
+                .configure(&self.gpu.device, &self.surface_config);
         }
+    }
+
+    fn present(&mut self, config: &Config, inputs: &Inputs, automatic: f32) -> Result<()> {
+        let item = config.wallpaper(&self.id);
+        let effects = item.map_or_else(Effects::default, Wallpaper::effects);
+        let (mouse_on, audio_on) = item.map_or((false, false), |item| config.reactions(item));
+        let pointer = inputs.pointer.filter(|_| mouse_on);
+        let audio = inputs.audio.filter(|_| audio_on);
+        let detail = effects.quality.detail(automatic);
+        if self.reactive.is_some() {
+            self.set_detail(detail);
+        }
+
         use CurrentSurfaceTexture::*;
         let frame = match self.surface.get_current_texture() {
             Success(frame) | Suboptimal(frame) => frame,
@@ -465,51 +548,124 @@ impl DesktopShader {
             Lost => bail!("The desktop graphics surface was lost"),
             Validation => bail!("The desktop graphics surface failed validation"),
         };
-        let (w, h) = (self.surface_config.width, self.surface_config.height);
-        let mouse = cursor_uniform(self.origin, self.window_size);
+        let step = self.last_draw.elapsed().as_secs_f32();
+        self.last_draw = Instant::now();
+        // Adding up steps keeps the picture in place when the speed changes.
+        self.clock += f64::from(step.min(0.25) * config.shader_speed);
+        let sample = pointer.map(|pointer| pointer.sample(self.origin, self.window_size));
+        let reactive = self.reactive.as_mut().map(|state| {
+            let speed = config.shader_speed * effects.speed;
+            let frame = audio.as_ref().map(|audio| &audio.frame);
+            state.advance(
+                step,
+                sample.map(|(sample, _)| sample),
+                frame,
+                &effects,
+                speed,
+            );
+            state.uniforms(&effects, detail)
+        });
+        let mouse = sample.map_or([0.0; 4], |(sample, inside)| {
+            [
+                sample.position[0],
+                sample.position[1],
+                f32::from(sample.pressed),
+                f32::from(inside),
+            ]
+        });
         let data = uniforms(
-            [w, h],
-            self.started.elapsed().as_secs_f32() * config.shader_speed,
+            [self.surface_config.width, self.surface_config.height],
+            if self.builtin {
+                fold_clock(self.clock)
+            } else {
+                self.clock as f32
+            },
             config.shader_color,
-            audio,
+            audio.map_or([0.0; 4], |audio| audio.levels),
             mouse,
             config.scaling,
             self.source_aspect,
         );
         let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
         self.shader
-            .draw(&self.gpu, &frame.texture, data, &mut encoder);
+            .draw(&self.gpu, &frame.texture, &(data, reactive), &mut encoder);
         self.gpu.queue.submit([encoder.finish()]);
         self.gpu.queue.present(frame);
         Ok(())
     }
 }
 
-fn cursor_uniform(origin: [i32; 2], dimensions: [u32; 2]) -> [f32; 4] {
-    let mut point = POINT::default();
-    // SAFETY: The pointer is a valid writable Win32 point.
-    if unsafe { GetCursorPos(&mut point) }.is_err() {
-        return [0.0; 4];
+/// Input state shared by every display for one round of drawing.
+#[derive(Clone, Copy, Default)]
+pub struct Inputs {
+    pub pointer: Option<Pointer>,
+    pub audio: Option<Analysis>,
+}
+
+#[derive(Clone, Copy)]
+pub struct Pointer {
+    point: POINT,
+    /// The desktop itself is under the pointer, not a window or the taskbar.
+    on_desktop: bool,
+    pressed: bool,
+}
+
+impl Pointer {
+    /// Look at the pointer once. This reads its state and hooks nothing.
+    pub fn read() -> Option<Self> {
+        let mut point = POINT::default();
+        // SAFETY: Read-only queries; `point` is a valid writable Win32 point.
+        unsafe {
+            GetCursorPos(&mut point).ok()?;
+            let root = GetAncestor(WindowFromPoint(point), GA_ROOT);
+            let on_desktop = governor::is_desktop_shell_window(root);
+            // This call reports physical buttons, so follow a swapped mouse.
+            let button = if GetSystemMetrics(SM_SWAPBUTTON) != 0 {
+                VK_RBUTTON
+            } else {
+                VK_LBUTTON
+            };
+            let pressed = on_desktop && GetAsyncKeyState(button.0.into()) as u16 & 0x8000 != 0;
+            Some(Self {
+                point,
+                on_desktop,
+                pressed,
+            })
+        }
     }
-    let [width, height] = dimensions;
-    let x = point.x - origin[0];
-    let y = point.y - origin[1];
-    let inside = x >= 0 && y >= 0 && x < width as i32 && y < height as i32;
-    [
-        x as f32 / width.max(1) as f32,
-        y as f32 / height.max(1) as f32,
-        // SAFETY: This query only reads the left mouse-button state.
-        (unsafe { GetAsyncKeyState(VK_LBUTTON.0.into()) } as u16 & 0x8000 != 0) as u8 as f32,
-        inside as u8 as f32,
-    ]
+
+    /// Position on one display, and whether the pointer is anywhere inside it.
+    fn sample(&self, origin: [i32; 2], size: [u32; 2]) -> (PointerSample, bool) {
+        let (position, inside) = display_position([self.point.x, self.point.y], origin, size);
+        let sample = PointerSample {
+            position,
+            active: inside && self.on_desktop,
+            pressed: self.pressed,
+        };
+        (sample, inside)
+    }
+}
+
+/// Whether the governor may lower this wallpaper's detail to save GPU time.
+pub fn adjustable(item: &Wallpaper) -> bool {
+    item.inputs().reactive && item.effects().quality == Quality::Auto
 }
 
 pub fn thumbnail(item: &Wallpaper, path: &Path) -> Result<()> {
-    const W: u32 = 640;
-    const H: u32 = 360;
     let gpu = Gpu::new(Gpu::instance(), None)?;
+    let effects = Effects::default();
+    let reactive = Reactive::showcase(&effects).uniforms(&effects, 1.0);
+    let pixels = render_still(&gpu, item, reactive)?;
+    save_png(path, STILL[0], STILL[1], &pixels)
+}
+
+const STILL: [u32; 2] = [640, 360];
+
+fn render_still(gpu: &Gpu, item: &Wallpaper, reactive: [f32; REACTIVE_FLOATS]) -> Result<Vec<u8>> {
+    const W: u32 = STILL[0];
+    const H: u32 = STILL[1];
     let format = TextureFormat::Rgba8Unorm;
-    let shader = Shader::new(&gpu, item, format)?;
+    let shader = Shader::new(gpu, item, format)?;
     let size = Extent3d {
         width: W,
         height: H,
@@ -534,16 +690,19 @@ pub fn thumbnail(item: &Wallpaper, path: &Path) -> Result<()> {
     });
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
     shader.draw(
-        &gpu,
+        gpu,
         &texture,
-        uniforms(
-            [W, H],
-            0.65,
-            [255; 3],
-            [0.0; 4],
-            [0.0; 4],
-            Scaling::Fill,
-            16.0 / 9.0,
+        &(
+            uniforms(
+                [W, H],
+                0.65,
+                [255; 3],
+                [0.0; 4],
+                [0.0; 4],
+                Scaling::Fill,
+                16.0 / 9.0,
+            ),
+            Some(reactive),
         ),
         &mut encoder,
     );
@@ -570,7 +729,7 @@ pub fn thumbnail(item: &Wallpaper, path: &Path) -> Result<()> {
     })?;
     rx.recv_timeout(Duration::from_secs(2))??;
     let pixels = buffer.slice(..).get_mapped_range()?;
-    save_png(path, W, H, &pixels)
+    Ok(pixels.to_vec())
 }
 
 pub fn save_png(path: &Path, width: u32, height: u32, pixels: &[u8]) -> Result<()> {
@@ -580,4 +739,67 @@ pub fn save_png(path: &Path, width: u32, height: u32, pixels: &[u8]) -> Result<(
     encoder.set_depth(png::BitDepth::Eight);
     encoder.write_header()?.write_image_data(pixels)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use deskbloom_shared::{builtins::BUILTINS, reactive::AudioFrame};
+
+    use super::*;
+
+    /// Average change per colour channel between two pictures, 0 to 255.
+    fn difference(a: &[u8], b: &[u8]) -> f64 {
+        let total: u64 = a
+            .iter()
+            .zip(b)
+            .map(|(a, b)| u64::from(a.abs_diff(*b)))
+            .sum();
+        total as f64 / a.len() as f64
+    }
+
+    /// Renders with whatever adapter the machine has; CI uses Windows' own
+    /// software renderer, which goes through the same shader compiler as a GPU.
+    #[test]
+    fn builtins_draw_and_react_to_each_input_they_claim() {
+        let gpu = Gpu::new(Gpu::instance(), None).unwrap();
+        println!("adapter: {:?}", gpu.adapter.get_info());
+        let effects = Effects::default();
+        let settle = |pointer: bool, audio: bool| {
+            let mut state = Reactive::default();
+            for index in 0..30 {
+                let seconds = index as f32 / 30.0;
+                let sample = PointerSample {
+                    position: [0.3 + 0.3 * seconds, 0.75],
+                    active: true,
+                    pressed: index == 20,
+                };
+                let frame = AudioFrame::demo(seconds);
+                state.advance(
+                    1.0 / 30.0,
+                    pointer.then_some(sample),
+                    audio.then_some(&frame),
+                    &effects,
+                    1.0,
+                );
+            }
+            state.uniforms(&effects, 1.0)
+        };
+        for builtin in &BUILTINS {
+            let item = builtin.wallpaper();
+            let started = Instant::now();
+            let idle = render_still(&gpu, &item, settle(false, false)).unwrap();
+            let elapsed = started.elapsed();
+            let colours: std::collections::HashSet<_> = idle.chunks_exact(4).collect();
+            assert!(colours.len() > 500, "{} looks blank", item.title);
+            let mouse = render_still(&gpu, &item, settle(true, false)).unwrap();
+            let audio = render_still(&gpu, &item, settle(false, true)).unwrap();
+            let (mouse, audio) = (difference(&idle, &mouse), difference(&idle, &audio));
+            println!(
+                "{}: first picture {elapsed:?}, mouse {mouse:.2}, audio {audio:.2}",
+                item.title
+            );
+            assert_eq!(mouse > 0.5, item.inputs().mouse, "{} mouse", item.title);
+            assert_eq!(audio > 0.5, item.inputs().audio, "{} audio", item.title);
+        }
+    }
 }

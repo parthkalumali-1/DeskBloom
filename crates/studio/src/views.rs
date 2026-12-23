@@ -1,7 +1,9 @@
 use std::{process::Command as Process, time::Duration};
 
 use deskbloom_shared::{
-    Command, Fps, Scaling, Wallpaper, config_dir, system_executable, validate_local_file,
+    Command, Fps, Scaling, Wallpaper, config_dir,
+    reactive::{Effects, Focus, Quality},
+    system_executable, validate_local_file,
 };
 use eframe::egui::{
     self, Align2, Button, Color32, ComboBox, CornerRadius, Key, Rect, RichText, ScrollArea, Sense,
@@ -54,12 +56,13 @@ impl Studio {
             (Filter::All, "All", None, 44.0),
             (Filter::Videos, "Videos", Some("play"), 72.0),
             (Filter::Shaders, "Shaders", Some("shaders"), 79.0),
+            (Filter::Interactive, "Interactive", None, 80.0),
             (Filter::Favorites, "Favorites", Some("star_outline"), 87.0),
         ];
         let search_width = if shaders {
             width
         } else {
-            (width - 306.0).max(150.0)
+            (width - 391.0).max(150.0)
         };
         let search = rect(x, y_search, search_width, 34.0);
         style::panel(ui.painter(), search, 6);
@@ -163,6 +166,7 @@ impl Studio {
                         Filter::All => true,
                         Filter::Videos => item.kind.video(),
                         Filter::Shaders => item.kind.shader(),
+                        Filter::Interactive => item.inputs().reactive,
                         Filter::Favorites => item.favorite,
                     }
                 };
@@ -285,6 +289,26 @@ impl Studio {
                 "play"
             },
         );
+        let inputs = item.inputs();
+        if inputs.reactive {
+            let label = if inputs.audio {
+                "Mouse + audio"
+            } else {
+                "Mouse"
+            };
+            let width = if inputs.audio { 88.0 } else { 46.0 };
+            let badge = rect(media.left() - width - 4.0, media.top(), width, 22.0);
+            ui.painter()
+                .rect_filled(badge, 5, Color32::from_black_alpha(147));
+            text(
+                ui.painter(),
+                badge.center(),
+                Align2::CENTER_CENTER,
+                label,
+                11.5,
+                TEXT,
+            );
+        }
         let title = rect(r.left() + 9.0, image.bottom() + 3.0, r.width() - 18.0, 23.0);
         style::clipped_text(ui.painter(), title, &item.title, 15.0, TEXT);
         if ui
@@ -400,8 +424,22 @@ impl Studio {
                 let w = bounds.width();
                 let item = self.snapshot.config.wallpaper(&self.selected).cloned();
                 let preview_space = if item.is_some() { 64.0 } else { 0.0 };
+                if let Some(item) = &item
+                    && self.effects.0 != item.id
+                {
+                    self.effects = (item.id.clone(), item.effects());
+                }
+                let rows = item
+                    .as_ref()
+                    .map(|item| self.effect_rows(item))
+                    .unwrap_or_default();
+                let effects_height = if rows.is_empty() {
+                    0.0
+                } else {
+                    46.0 + rows.iter().map(EffectRow::height).sum::<f32>()
+                };
                 let content_height = if item.is_some() {
-                    preview_space + 212.0
+                    preview_space + 212.0 + effects_height
                 } else {
                     250.0
                 };
@@ -433,6 +471,10 @@ impl Studio {
                     }
                     let playback = rect(stack.left(), stack.top() + preview_space, w, 202.0);
                     self.playback(ui, playback);
+                    if !rows.is_empty() {
+                        let panel = rect(stack.left(), playback.bottom() + 10.0, w, effects_height);
+                        self.effects_panel(ui, panel, &item, &rows);
+                    }
                 } else {
                     style::panel(ui.painter(), stack, 10);
                     let logo = rect(stack.center().x - 42.0, stack.top() + 30.0, 84.0, 84.0);
@@ -462,6 +504,186 @@ impl Studio {
                     );
                 }
             });
+    }
+
+    /// Controls for the selected wallpaper: only what it can use, and details
+    /// only while the reaction they belong to is on.
+    fn effect_rows(&self, item: &Wallpaper) -> Vec<EffectRow> {
+        let inputs = item.inputs();
+        if !inputs.mouse && !inputs.audio {
+            return Vec::new();
+        }
+        if !self.snapshot.config.interactive {
+            return vec![EffectRow::Interactive];
+        }
+        let effects = &self.effects.1;
+        let mut rows = Vec::new();
+        if inputs.mouse {
+            rows.push(EffectRow::Mouse);
+            if inputs.reactive && effects.mouse {
+                rows.extend([EffectRow::Clicks, EffectRow::MouseStrength]);
+            }
+        }
+        if inputs.audio {
+            rows.push(EffectRow::Audio);
+            if !self.audio_on() {
+                rows.push(EffectRow::Hint(
+                    "Uses what your PC is playing, never the microphone.",
+                ));
+            } else if inputs.reactive {
+                rows.extend([
+                    EffectRow::Sensitivity,
+                    EffectRow::Smoothing,
+                    EffectRow::Focus,
+                ]);
+            }
+        }
+        if inputs.reactive {
+            rows.push(EffectRow::Strength);
+            if inputs.particles {
+                rows.push(EffectRow::Particles);
+            }
+            rows.extend([EffectRow::Speed, EffectRow::Quality]);
+        } else {
+            rows.push(EffectRow::Hint("Works if this shader uses them."));
+        }
+        rows
+    }
+
+    fn audio_on(&self) -> bool {
+        self.snapshot.config.audio_reactive && self.effects.1.audio
+    }
+
+    fn save_effects(&mut self) {
+        let (id, effects) = self.effects.clone();
+        self.command(Command::SetEffects { id, effects });
+    }
+
+    fn effects_panel(&mut self, ui: &mut Ui, r: Rect, item: &Wallpaper, rows: &[EffectRow]) {
+        style::panel(ui.painter(), r, 10);
+        section_heading(ui, r, "shaders", "Effects");
+        if item.inputs().reactive && self.effects.1 != Effects::default() {
+            let reset = rect(r.right() - 62.0, r.top() + 8.0, 52.0, 24.0);
+            if button(ui, reset, "Reset", None, Tone::Neutral).clicked() {
+                // Listening is a separate choice; resetting must not change it.
+                let audio = self.effects.1.audio;
+                self.effects.1 = Effects {
+                    audio,
+                    ..Effects::default()
+                };
+                self.save_effects();
+            }
+        }
+        let mut y = r.top() + 38.0;
+        for row in rows {
+            let area = rect(r.left() + 10.0, y, r.width() - 20.0, row.height());
+            y += row.height();
+            self.effect_row(ui, area, *row);
+        }
+    }
+
+    fn effect_row(&mut self, ui: &mut Ui, r: Rect, row: EffectRow) {
+        let label = |ui: &Ui, label: &str| {
+            let at = pos2(r.left(), r.center().y);
+            text(ui.painter(), at, Align2::LEFT_CENTER, label, 12.8, TEXT);
+        };
+        let switch = |ui: &mut Ui, name: &str, enabled: bool| {
+            label(ui, name);
+            let at = rect(r.right() - 36.0, r.center().y - 10.0, 34.0, 20.0);
+            toggle(ui, at, name, enabled).clicked()
+        };
+        let before = self.effects.1;
+        let effects = &mut self.effects.1;
+        let (name, value, range) = match row {
+            EffectRow::Hint(hint) => {
+                let at = pos2(r.left(), r.center().y - 2.0);
+                text(ui.painter(), at, Align2::LEFT_CENTER, hint, 11.5, MUTED);
+                return;
+            }
+            EffectRow::Interactive => {
+                if switch(ui, "React to mouse and audio", false) {
+                    self.command(Command::SetInteractive(true));
+                }
+                return;
+            }
+            EffectRow::Mouse => {
+                if switch(ui, "React to mouse", effects.mouse) {
+                    effects.mouse = !effects.mouse;
+                    self.save_effects();
+                }
+                return;
+            }
+            EffectRow::Clicks => {
+                if switch(ui, "React to clicks", effects.clicks) {
+                    effects.clicks = !effects.clicks;
+                    self.save_effects();
+                }
+                return;
+            }
+            EffectRow::Audio => {
+                let enabled = self.audio_on();
+                if switch(ui, "React to system audio", enabled) {
+                    self.effects.1.audio = !enabled;
+                    if !enabled && !self.snapshot.config.audio_reactive {
+                        self.command(Command::SetAudio(true));
+                    }
+                    self.save_effects();
+                }
+                return;
+            }
+            EffectRow::Focus => {
+                label(ui, "Focus");
+                let area = rect(r.left() + 83.0, r.top() + 2.0, r.width() - 83.0, 26.0);
+                for (i, focus) in Focus::ALL.into_iter().enumerate() {
+                    if segment(ui, area, i, 3, focus.label(), effects.focus == focus) {
+                        effects.focus = focus;
+                    }
+                }
+                if effects.focus != before.focus {
+                    self.save_effects();
+                }
+                return;
+            }
+            EffectRow::Quality => {
+                label(ui, "Quality");
+                let area = rect(r.left() + 59.0, r.top() + 2.0, r.width() - 59.0, 26.0);
+                for (i, quality) in Quality::ALL.into_iter().enumerate() {
+                    if segment(ui, area, i, 4, quality.label(), effects.quality == quality) {
+                        effects.quality = quality;
+                    }
+                }
+                if effects.quality != before.quality {
+                    self.save_effects();
+                }
+                return;
+            }
+            EffectRow::MouseStrength => ("Mouse strength", &mut effects.mouse_strength, 0.0..=2.0),
+            EffectRow::Sensitivity => ("Sensitivity", &mut effects.sensitivity, 0.0..=2.0),
+            EffectRow::Smoothing => ("Smoothing", &mut effects.smoothing, 0.0..=1.0),
+            EffectRow::Strength => ("Effect strength", &mut effects.strength, 0.0..=2.0),
+            EffectRow::Particles => ("Particles", &mut effects.particles, 0.0..=2.0),
+            EffectRow::Speed => ("Speed", &mut effects.speed, 0.1..=3.0),
+        };
+        label(ui, name);
+        let width = r.width() - 142.0;
+        let area = rect(r.left() + 100.0, r.center().y - 10.0, width, 22.0);
+        let mut slider = child(ui, area, name);
+        slider.spacing_mut().slider_width = width;
+        let response = slider
+            .add(Slider::new(value, range).show_value(false))
+            .on_hover_text(name);
+        let shown = format!("{:.0}%", *value * 100.0);
+        text(
+            ui.painter(),
+            pos2(r.right(), r.center().y),
+            Align2::RIGHT_CENTER,
+            &shown,
+            11.0,
+            MUTED,
+        );
+        if slider_commit(ui, &response) {
+            self.save_effects();
+        }
     }
 
     fn playback(&mut self, ui: &mut Ui, r: Rect) {
@@ -584,12 +806,15 @@ impl Studio {
     fn audio(&mut self, ui: &mut Ui) {
         group(ui, "System audio", |ui| {
             let enabled = self.snapshot.config.audio_reactive;
-            if setting(ui, "WASAPI loopback", enabled) {
+            if setting(ui, "React to system audio", enabled) {
                 self.command(Command::SetAudio(!enabled));
             }
             ui.label(
-                RichText::new("Send playback-device audio levels to wallpaper shaders.")
-                    .color(MUTED),
+                RichText::new(
+                    "Lets wallpapers move with whatever your PC is playing. DeskBloom listens to \
+                     the speaker output only, never the microphone, and records nothing.",
+                )
+                .color(MUTED),
             );
             let response = ui.add(
                 Slider::new(&mut self.gain, 0.0..=3.0)
@@ -601,6 +826,9 @@ impl Studio {
             }
         });
         group(ui, "Live audio levels", |ui| {
+            ui.label(
+                RichText::new("Shown while a wallpaper that uses audio is visible.").color(MUTED),
+            );
             for (label, value) in ["Bass", "Mid", "Treble"]
                 .into_iter()
                 .zip(self.snapshot.telemetry.audio)
@@ -821,6 +1049,16 @@ impl Studio {
             }
         });
         group(ui, "Shader playback", |ui| {
+            let interactive = self.snapshot.config.interactive;
+            if setting(ui, "React to mouse and audio", interactive) {
+                self.command(Command::SetInteractive(!interactive));
+            }
+            ui.label(
+                RichText::new(
+                    "Turn this off to stop every wallpaper from reacting. Select a wallpaper to change only that one.",
+                )
+                .color(MUTED),
+            );
             let speed = ui.add(
                 Slider::new(&mut self.speed, 0.1..=3.0)
                     .fixed_decimals(2)
@@ -914,10 +1152,8 @@ impl Studio {
         let current = self
             .notice
             .as_ref()
-            .and_then(|(message, error, time)| {
-                (time.elapsed() < Duration::from_secs(if *error { 14 } else { 4 }))
-                    .then_some((message.as_str(), *error))
-            })
+            .filter(|_| dismissible)
+            .map(|(message, error, _)| (message.as_str(), *error))
             .or(fallback);
         if let Some((message, error)) = current {
             let r = rect(
@@ -972,6 +1208,33 @@ impl Studio {
 
     pub(super) fn external_error(&mut self, message: String) {
         self.notice = Some((message, true, std::time::Instant::now()));
+    }
+}
+
+#[derive(Clone, Copy)]
+enum EffectRow {
+    Interactive,
+    Mouse,
+    Clicks,
+    MouseStrength,
+    Audio,
+    Sensitivity,
+    Smoothing,
+    Focus,
+    Strength,
+    Particles,
+    Speed,
+    Quality,
+    Hint(&'static str),
+}
+
+impl EffectRow {
+    fn height(&self) -> f32 {
+        if matches!(self, Self::Hint(_)) {
+            22.0
+        } else {
+            31.0
+        }
     }
 }
 

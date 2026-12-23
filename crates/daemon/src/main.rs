@@ -5,10 +5,12 @@ mod governor;
 mod proxy;
 mod shader;
 mod shell;
+mod spectrum;
 mod telemetry;
 mod video;
 
 use std::{
+    cell::OnceCell,
     collections::{HashMap, HashSet},
     fs::{self, OpenOptions},
     io::{Cursor, Write},
@@ -26,9 +28,11 @@ use std::{
 use anyhow::{Context, Result, bail};
 use deskbloom_shared::{
     ALL_DISPLAYS, Command, Config, Display, Fps, Kind, RESUME_MESSAGE, Reply, Scaling, Snapshot,
-    Wallpaper, append_log, config_dir, displays, dpi_awareness, listen, read_message, send,
-    set_startup, shaders::MAX_SHADER_BYTES, startup_enabled, validate_local_file, validate_safe_id,
-    validate_thumbnail_path, write_message,
+    Wallpaper, append_log, config_dir, displays, dpi_awareness, listen,
+    reactive::{Effects, Quality},
+    read_message, send, set_startup,
+    shaders::MAX_SHADER_BYTES,
+    startup_enabled, validate_local_file, validate_safe_id, validate_thumbnail_path, write_message,
 };
 use tray_icon::{
     Icon, TrayIcon, TrayIconBuilder,
@@ -523,6 +527,7 @@ struct Daemon {
     display_list: Vec<Display>,
     engine: Option<Engine>,
     audio: Option<audio::Audio>,
+    audio_wanted_at: Instant,
     sampler: telemetry::Sampler,
     governor: governor::Governor,
     error: Option<String>,
@@ -547,6 +552,7 @@ impl Daemon {
             display_list: Vec::new(),
             engine: None,
             audio: None,
+            audio_wanted_at: Instant::now(),
             sampler: telemetry::Sampler::new(),
             governor: governor::Governor::new(),
             error: None,
@@ -632,10 +638,32 @@ impl Daemon {
                 }
             }
         }
-        let has_shader = self.engine.as_ref().is_some_and(Engine::has_shader);
-        if self.config.audio_reactive && has_shader {
+        let wanted = self.audio_wanted();
+        self.update_audio(wanted);
+    }
+
+    /// Whether any visible wallpaper would use system audio right now.
+    fn audio_wanted(&self) -> bool {
+        self.config.interactive
+            && self.config.audio_reactive
+            && self
+                .engine
+                .as_ref()
+                .is_some_and(|engine| engine.wants_audio(&self.config))
+    }
+
+    /// Capture only while it is used. A short delay before stopping avoids
+    /// restarting the stream when windows are moved around.
+    fn update_audio(&mut self, wanted: bool) {
+        let now = Instant::now();
+        if wanted {
+            self.audio_wanted_at = now;
             self.audio.get_or_insert_with(audio::Audio::start);
-        } else {
+        } else if self.audio.is_some()
+            && (self.engine.is_none()
+                || !self.config.audio_reactive
+                || now - self.audio_wanted_at >= Duration::from_secs(3))
+        {
             self.audio.take();
         }
     }
@@ -758,6 +786,7 @@ impl Daemon {
                     video.set_paused(true);
                 }
             }
+            self.update_audio(false);
             return;
         }
         for layer in &mut engine.layers {
@@ -771,13 +800,16 @@ impl Daemon {
         let audio = self
             .audio
             .as_ref()
-            .map_or([0.0; 4], |audio| audio.levels(self.config.audio_gain));
+            .map(|audio| audio.analysis(self.config.audio_gain));
         let started = Instant::now();
-        let draw_result = engine.draw(now, &self.config, audio, self.governor.scale());
+        let draw_result = engine.draw(now, &self.config, audio, &self.governor);
         let frame_period = engine.frame_period(&self.config, self.governor.scale());
+        let adjustable = engine.adjustable(&self.config);
         let gpu = self.sampler.update().gpu;
         match draw_result {
-            Ok(true) => self.governor.feed(gpu, started.elapsed(), frame_period),
+            Ok(true) => self
+                .governor
+                .feed(gpu, started.elapsed(), frame_period, adjustable),
             Ok(false) => {}
             Err(error) => {
                 let detail = format!("{error:#}");
@@ -787,6 +819,8 @@ impl Daemon {
                 self.retry = Some(now + Duration::from_secs(3));
             }
         }
+        let wanted = self.audio_wanted();
+        self.update_audio(wanted);
     }
 
     fn wait(&self) -> u32 {
@@ -838,10 +872,9 @@ impl Daemon {
             .error
             .clone()
             .or_else(|| self.audio.as_ref().and_then(audio::Audio::error));
-        telemetry.audio = self
-            .audio
-            .as_ref()
-            .map_or([0.0; 4], |audio| audio.levels(self.config.audio_gain));
+        telemetry.audio = self.audio.as_ref().map_or([0.0; 4], |audio| {
+            audio.analysis(self.config.audio_gain).levels
+        });
         let (message, error) = match result {
             Ok(message) => (message, None),
             Err(error) => (None, Some(format!("{error:#}"))),
@@ -871,9 +904,18 @@ impl Daemon {
                 if !validate_safe_id(&id) {
                     bail!("Invalid wallpaper identifier");
                 }
-                config
+                let item = config
                     .wallpaper(&id)
                     .context("Wallpaper no longer exists")?;
+                let notice = if item.inputs().reactive
+                    && item.inputs().audio
+                    && item.effects().audio
+                    && !config.audio_reactive
+                {
+                    "Wallpaper applied. Turn on React to system audio to make it move with music."
+                } else {
+                    "Wallpaper applied"
+                };
                 let applied_id = id.clone();
                 if display == ALL_DISPLAYS {
                     config.current = id;
@@ -890,7 +932,7 @@ impl Daemon {
                 config.paused = false;
                 rebuild = true;
                 applied = Some(applied_id);
-                Some("Wallpaper applied".into())
+                Some(notice.into())
             }
             Command::Rename { id, title } => {
                 if !validate_safe_id(&id) {
@@ -969,6 +1011,19 @@ impl Daemon {
                     config.current.clone_from(id);
                 }
                 config.scaling = value;
+                None
+            }
+            Command::SetEffects { id, effects } => {
+                if !validate_safe_id(&id) {
+                    bail!("Invalid wallpaper identifier");
+                }
+                let effects = effects.sanitized();
+                item_mut(&mut config, &id)?.effects =
+                    (effects != Effects::default()).then_some(effects);
+                None
+            }
+            Command::SetInteractive(value) => {
+                config.interactive = value;
                 None
             }
             Command::SetAudio(value) => {
@@ -1305,6 +1360,7 @@ fn prepare_item(path: &Path, directory: &Path) -> Result<Wallpaper> {
         height: 2160,
         fps: None,
         thumbnail: None,
+        effects: None,
     };
     if item.kind.shader() {
         shader::thumbnail(&item, &thumbnail)?;
@@ -1598,18 +1654,43 @@ impl Engine {
         }
     }
 
-    fn has_shader(&self) -> bool {
-        self.layers
-            .iter()
-            .any(|layer| matches!(layer.kind, LayerKind::Shader(_)))
+    /// Shader layers with the library entry each one shows.
+    fn shaders<'a>(
+        &'a self,
+        config: &'a Config,
+    ) -> impl Iterator<Item = (&'a shader::DesktopShader, &'a Wallpaper)> {
+        self.layers.iter().filter_map(|layer| match &layer.kind {
+            LayerKind::Shader(shader) => Some((&**shader, config.wallpaper(shader.id())?)),
+            LayerKind::Video(..) => None,
+        })
+    }
+
+    fn wants_audio(&self, config: &Config) -> bool {
+        self.shaders(config)
+            .any(|(shader, item)| config.reactions(item).1 && !shader.is_occluded())
+    }
+
+    fn adjustable(&self, config: &Config) -> bool {
+        self.shaders(config)
+            .any(|(_, item)| shader::adjustable(item))
     }
 
     fn layer_period(&self, layer: &Layer, config: &Config, scale: f32) -> Duration {
         let fps = match config.fps {
             Fps::Thirty => 30.0,
             Fps::Sixty => 60.0,
-            Fps::Auto => match layer.kind {
-                LayerKind::Shader(_) => 30.0,
+            Fps::Auto => match &layer.kind {
+                LayerKind::Shader(shader) => {
+                    let quality = config
+                        .wallpaper(shader.id())
+                        .map_or(Quality::Auto, |item| item.effects().quality);
+                    // Pointer movement is where a low frame rate shows most.
+                    if matches!(quality, Quality::Auto | Quality::High) && shader.pointer_moving() {
+                        60.0
+                    } else {
+                        30.0
+                    }
+                }
                 LayerKind::Video(_, fps) => f64::from(fps.unwrap_or(30.0).clamp(1.0, 60.0)),
             },
         }
@@ -1626,30 +1707,47 @@ impl Engine {
             .unwrap_or_else(|| Duration::from_secs_f64(1.0 / 30.0))
     }
 
-    fn draw(&mut self, now: Instant, config: &Config, audio: [f32; 4], scale: f32) -> Result<bool> {
+    fn draw(
+        &mut self,
+        now: Instant,
+        config: &Config,
+        audio: Option<spectrum::Analysis>,
+        governor: &governor::Governor,
+    ) -> Result<bool> {
         let mut drew = false;
-        let lite = self.lite;
-        for layer in &mut self.layers {
+        // Read at most once per round, and only if a wallpaper uses it.
+        let pointer = OnceCell::new();
+        for index in 0..self.layers.len() {
+            let layer = &self.layers[index];
             if now < layer.next_frame {
                 continue;
             }
-            let fps = match config.fps {
-                Fps::Thirty => 30.0,
-                Fps::Sixty => 60.0,
-                Fps::Auto => match layer.kind {
-                    LayerKind::Shader(_) => 30.0,
-                    LayerKind::Video(_, fps) => f64::from(fps.unwrap_or(30.0).clamp(1.0, 60.0)),
-                },
-            }
-            .min(if lite { 30.0 } else { f64::INFINITY })
-                * f64::from(scale.max(1.0 / 6.0));
-            let period = Duration::from_secs_f64(fps.clamp(1.0, 60.0).recip());
+            let period = self.layer_period(layer, config, governor.scale());
             let next = layer.next_frame + period;
+            let layer = &mut self.layers[index];
             layer.next_frame = if next > now { next } else { now + period };
-            drew = true;
             match &mut layer.kind {
-                LayerKind::Shader(shader) => shader.draw(config, audio)?,
-                LayerKind::Video(video, _) => video.draw(config)?,
+                LayerKind::Shader(shader) => {
+                    let mouse = config
+                        .wallpaper(shader.id())
+                        .is_some_and(|item| config.reactions(item).0);
+                    let inputs = shader::Inputs {
+                        pointer: mouse
+                            .then(|| *pointer.get_or_init(shader::Pointer::read))
+                            .flatten(),
+                        audio,
+                    };
+                    if shader.draw(config, &inputs, governor.detail())? {
+                        drew = true;
+                    } else {
+                        // Hidden behind windows; look again a few times a second.
+                        layer.next_frame = now + Duration::from_millis(300);
+                    }
+                }
+                LayerKind::Video(video, _) => {
+                    drew = true;
+                    video.draw(config)?;
+                }
             }
         }
         Ok(drew)
