@@ -20,7 +20,8 @@ bytemuck = { version = "1", features = ["derive"] }
 tray-icon = "0.24"
 windows-core = "0.61"
 wasapi = "0.28"
-rustfft = "6"
+# The AVX code paths add size without a visible gain for one small transform.
+rustfft = { version = "6", default-features = false, features = ["sse"] }
 tempfile = "3"
 windows = { workspace = true, features = [
     "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm",

@@ -1,0 +1,6 @@
+# Pinned so that package sizes and behavior are comparable between builds.
+[toolchain]
+channel = "1.100.1"
+profile = "minimal"
+components = ["rustfmt"]
+targets = ["x86_64-pc-windows-msvc"]

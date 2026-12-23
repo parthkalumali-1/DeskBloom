@@ -20,3 +20,4 @@
 !.env.example
 Thumbs.db
 .DS_Store
+!/assets/shaders/*.spv

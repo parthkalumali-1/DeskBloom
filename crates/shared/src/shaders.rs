@@ -136,7 +136,7 @@ pub fn read_hlsl(path: &Path) -> Result<String> {
 }
 
 /// Parse and validate a raw little-endian SPIR-V byte slice.
-fn parse_spirv_bytes(bytes: &[u8]) -> Option<Vec<u32>> {
+pub(crate) fn parse_spirv_bytes(bytes: &[u8]) -> Option<Vec<u32>> {
     if bytes.len() < 20 || bytes.len() % 4 != 0 {
         return None;
     }

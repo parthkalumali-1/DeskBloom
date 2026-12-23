@@ -8,6 +8,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use crate::builtins::{BUILTINS, Builtin};
 use anyhow::{Context, Result, bail};
 use interprocess::local_socket::{
     GenericNamespaced, ListenerOptions, Stream, ToNsName, prelude::*,
@@ -16,6 +17,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 mod desktop;
 pub use desktop::{Display, displays, dpi_awareness, is_packaged, set_startup, startup_enabled};
+pub mod builtins;
 pub mod playback_cache;
 pub mod shaders;
 pub mod updater;
@@ -24,6 +26,15 @@ pub const PIPE_NAME: &str = "deskbloom_ipc";
 pub const ALL_DISPLAYS: &str = "";
 pub const RESUME_MESSAGE: &str = "Wallpaper playing";
 const MAX_MESSAGE: u64 = 2 * 1024 * 1024;
+/// Videos shipped with 0.1.21 only, without confirmed redistribution rights.
+const REMOVED_BUNDLED_VIDEOS: [&str; 5] = [
+    "dark-crusader-lords-of-the-fallen-ii.1920x1080.mp4",
+    "gta-6-vice-city-sunset.3840x2160.mp4",
+    "saber-and-subaru-brz.3840x2160.mp4",
+    "saber-summer-drive.3840x2160.mp4",
+    "subaru-awa-garage.3840x2160.mp4",
+];
+const STORE_PACKAGE_PREFIX: &str = "parthkalumali.deskbloom_";
 const REMOVED_STARTER_WALLPAPERS: [&str; 8] = [
     "cyber_grid",
     "aurora_borealis",
@@ -108,7 +119,7 @@ impl Kind {
     }
 
     pub fn shader(self) -> bool {
-        matches!(self, Self::Wgsl | Self::Hlsl)
+        matches!(self, Self::Builtin | Self::Wgsl | Self::Hlsl)
     }
 
     pub fn video(self) -> bool {
@@ -175,12 +186,13 @@ pub struct Config {
     pub pause_fullscreen: bool,
     /// Hold the wallpaper while the device runs on battery.
     pub pause_battery: bool,
-    /// Whether bundled example shaders have been seeded on initial setup.
-    #[serde(default)]
+    /// Whether a release before 0.1.22 added its example shaders to the library.
     pub seeded_examples: bool,
-    /// Whether the bundled sample video wallpapers have been added to the library.
-    #[serde(default)]
-    pub seeded_wallpaper_pack: bool,
+    /// Built-in shaders already offered to this library, so that one the user
+    /// removes is not added again.
+    pub registered_builtins: Vec<String>,
+    /// One-time message for the next Studio session.
+    pub notice: Option<String>,
     /// Automatically check, download, and install verified GitHub updates on Studio launch.
     #[serde(default = "default_true")]
     pub auto_update: bool,
@@ -209,7 +221,8 @@ impl Default for Config {
             pause_fullscreen: true,
             pause_battery: false,
             seeded_examples: false,
-            seeded_wallpaper_pack: false,
+            registered_builtins: Vec::new(),
+            notice: None,
             auto_update: true,
         }
     }
@@ -234,16 +247,14 @@ impl Config {
         displays.iter().any(|d| !self.assigned(&d.id).is_empty())
     }
 
-    pub fn next(&self) -> Option<String> {
-        if self.library.is_empty() {
-            return None;
-        }
-        let index = self.library.iter().position(|item| item.id == self.current);
-        Some(
-            self.library[index.map_or(0, |i| (i + 1) % self.library.len())]
-                .id
-                .clone(),
-        )
+    /// Library items in the order "Next" should try them, ending with the current one.
+    pub fn next_candidates(&self) -> impl Iterator<Item = &Wallpaper> {
+        let start = self
+            .library
+            .iter()
+            .position(|item| item.id == self.current)
+            .map_or(0, |index| index + 1);
+        self.library[start..].iter().chain(&self.library[..start])
     }
 
     pub fn load() -> Result<Self> {
@@ -274,10 +285,15 @@ impl Config {
         let sanitized = config.sanitize();
         let removed_starters = config.remove_starter_wallpapers();
         let removed_legacy_shaders = config.remove_legacy_seed_shaders();
-        let changed = sanitized || removed_starters || removed_legacy_shaders;
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(Path::to_path_buf));
+        let migration = config.migrate_bundled(exe_dir.as_deref());
+        let changed = sanitized || removed_starters || removed_legacy_shaders || migration.changed;
         if changed {
             config.save()?;
         }
+        migration.delete_generated_files();
         Ok(config)
     }
 
@@ -430,6 +446,91 @@ impl Config {
         removed
     }
 
+    /// Replace what releases before 0.1.22 kept in the install folder: drop the
+    /// five bundled videos, point the example shaders at the embedded versions,
+    /// and register built-in shaders this library has not seen yet.
+    fn migrate_bundled(&mut self, exe_dir: Option<&Path>) -> Migration {
+        let mut migration = Migration::default();
+        let mut remap = BTreeMap::new();
+        let mut library: Vec<Wallpaper> = Vec::with_capacity(self.library.len());
+        for mut item in std::mem::take(&mut self.library) {
+            let path = item.path.as_deref();
+            if path
+                .and_then(|path| bundled_name(path, "wallpapers", exe_dir))
+                .is_some_and(|name| REMOVED_BUNDLED_VIDEOS.contains(&name.as_str()))
+            {
+                migration.removed_videos.push(item);
+                continue;
+            }
+            let builtin = path
+                .and_then(|path| bundled_name(path, "shaders\\examples", exe_dir))
+                .and_then(|name| BUILTINS.iter().find(|b| b.legacy_file == name));
+            if let Some(builtin) = builtin {
+                migration.changed = true;
+                remap.insert(
+                    std::mem::replace(&mut item.id, builtin.id.into()),
+                    builtin.id.to_owned(),
+                );
+                item.kind = Kind::Builtin;
+                item.path = None;
+            }
+            if let Some(existing) = library.iter_mut().find(|other| other.id == item.id) {
+                existing.favorite |= item.favorite;
+            } else {
+                library.push(item);
+            }
+        }
+        self.library = library;
+
+        // The examples were already offered once; one that is absent now was
+        // removed by the user and must stay removed.
+        if self.registered_builtins.is_empty() && self.seeded_examples {
+            self.registered_builtins = BUILTINS.iter().map(|b| b.id.to_owned()).collect();
+            migration.changed = true;
+        }
+        for builtin in &BUILTINS {
+            if !self.registered_builtins.iter().any(|id| id == builtin.id) {
+                self.registered_builtins.push(builtin.id.into());
+                self.ensure_builtin(builtin);
+                migration.changed = true;
+            }
+        }
+
+        if !migration.removed_videos.is_empty() {
+            migration.changed = true;
+            let removed = |id: &str| migration.removed_videos.iter().any(|item| item.id == id);
+            if removed(&self.current) || self.assignments.values().any(|id| removed(id)) {
+                let fallback = BUILTINS
+                    .iter()
+                    .find(|b| self.wallpaper(b.id).is_some())
+                    .unwrap_or(&BUILTINS[0]);
+                self.ensure_builtin(fallback);
+                for item in &migration.removed_videos {
+                    remap.insert(item.id.clone(), fallback.id.to_owned());
+                }
+                self.notice = Some(format!(
+                    "The bundled video wallpapers were removed in this update. {} is showing instead.",
+                    fallback.title
+                ));
+            } else {
+                self.notice =
+                    Some("The bundled video wallpapers were removed in this update.".into());
+            }
+        }
+        for id in std::iter::once(&mut self.current).chain(self.assignments.values_mut()) {
+            if let Some(new_id) = remap.get(id) {
+                id.clone_from(new_id);
+            }
+        }
+        migration
+    }
+
+    fn ensure_builtin(&mut self, builtin: &Builtin) {
+        if self.wallpaper(builtin.id).is_none() {
+            self.library.push(builtin.wallpaper());
+        }
+    }
+
     pub fn save(&self) -> Result<()> {
         let directory = config_dir()?;
         fs::create_dir_all(&directory)?;
@@ -439,6 +540,53 @@ impl Config {
         file.persist(directory.join("config.json"))?;
         Ok(())
     }
+}
+
+#[derive(Default)]
+struct Migration {
+    changed: bool,
+    removed_videos: Vec<Wallpaper>,
+}
+
+impl Migration {
+    /// Delete thumbnails and converted copies of the removed videos. A copy's
+    /// name cannot be traced back once its source is gone, so the whole cache
+    /// is cleared; the daemon rebuilds copies of other videos when they play.
+    fn delete_generated_files(&self) {
+        if self.removed_videos.is_empty() {
+            return;
+        }
+        for item in &self.removed_videos {
+            if let Some(path) = item.thumbnail.as_deref().and_then(validate_thumbnail_path) {
+                let _ = fs::remove_file(path);
+            }
+        }
+        let Ok(entries) =
+            config_dir().and_then(|dir| Ok(fs::read_dir(dir.join("playback-cache"))?))
+        else {
+            return;
+        };
+        for path in entries.flatten().map(|entry| entry.path()) {
+            if path.extension().is_some_and(|ext| ext == "mp4") {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+}
+
+/// Lowercase file name of `path` if it sits in `folder` of this install or of
+/// any DeskBloom Store package version.
+fn bundled_name(path: &Path, folder: &str, exe_dir: Option<&Path>) -> Option<String> {
+    let path = regular_path(path).to_string_lossy().to_lowercase();
+    let (directory, name) = path.rsplit_once('\\')?;
+    let root = directory.strip_suffix(folder)?.strip_suffix('\\')?;
+    let installed =
+        exe_dir.is_some_and(|dir| regular_path(dir).to_string_lossy().to_lowercase() == root);
+    let packaged = root
+        .rsplit('\\')
+        .next()
+        .is_some_and(|package| package.starts_with(STORE_PACKAGE_PREFIX));
+    (installed || packaged).then(|| name.to_owned())
 }
 
 pub fn config_dir() -> Result<PathBuf> {
@@ -957,6 +1105,7 @@ pub enum Command {
     SetFullscreenPause(bool),
     SetBatteryPause(bool),
     SetAutoUpdate(bool),
+    DismissNotice,
     ClearAssignment(String),
     Exit,
 }
@@ -1101,6 +1250,131 @@ mod tests {
         assert_eq!(config.library[0].title, "Valid");
         assert_eq!(config.library[0].fps, None);
         assert_eq!(config.library[0].thumbnail, None);
+    }
+
+    fn library_item(id: &str, kind: Kind, path: &str) -> Wallpaper {
+        Wallpaper {
+            id: id.into(),
+            title: format!("Title {id}"),
+            kind,
+            path: Some(PathBuf::from(path)),
+            favorite: true,
+            width: 3840,
+            height: 2160,
+            fps: None,
+            thumbnail: None,
+        }
+    }
+
+    #[test]
+    fn migration_moves_bundled_items_out_of_the_install_folder() {
+        const EXE_DIR: &str = r"C:\Users\p\AppData\Local\Programs\DeskBloom";
+        const OLD_STORE: &str =
+            r"C:\Program Files\WindowsApps\ParthKalumali.DeskBloom_0.1.21.0_x64__abc";
+        for root in [EXE_DIR, OLD_STORE] {
+            let mut config = Config {
+                seeded_examples: true,
+                current: "gta".into(),
+                library: vec![
+                    library_item(
+                        "gta",
+                        Kind::Mp4,
+                        &format!(r"{root}\wallpapers\GTA-6-vice-city-sunset.3840x2160.mp4"),
+                    ),
+                    library_item(
+                        "orbit",
+                        Kind::Hlsl,
+                        &format!(r"{root}\shaders\examples\orbit_garden.hlsl"),
+                    ),
+                    library_item(
+                        "own-copy",
+                        Kind::Mp4,
+                        r"D:\wallpapers\gta-6-vice-city-sunset.3840x2160.mp4",
+                    ),
+                    library_item(
+                        "own-file",
+                        Kind::Mp4,
+                        &format!(r"{root}\wallpapers\mine.mp4"),
+                    ),
+                ],
+                ..Default::default()
+            };
+            for (display, id) in [("a", "gta"), ("b", "orbit"), ("c", "own-copy")] {
+                config.assignments.insert(display.into(), id.into());
+            }
+            let migration = config.migrate_bundled(Some(Path::new(EXE_DIR)));
+            assert!(migration.changed);
+            assert_eq!(migration.removed_videos.len(), 1);
+
+            let ids: Vec<_> = config.library.iter().map(|item| item.id.as_str()).collect();
+            // Tidal Memory and Velvet Aurora were absent, so they stay removed.
+            assert_eq!(ids, ["deskbloom-orbit-garden", "own-copy", "own-file"]);
+            let orbit = config.wallpaper("deskbloom-orbit-garden").unwrap();
+            assert_eq!(orbit.title, "Title orbit");
+            assert!(orbit.favorite && orbit.path.is_none());
+            assert_eq!(config.current, "deskbloom-orbit-garden");
+            assert_eq!(config.assignments["a"], "deskbloom-orbit-garden");
+            assert_eq!(config.assignments["b"], "deskbloom-orbit-garden");
+            assert_eq!(config.assignments["c"], "own-copy");
+            assert!(config.notice.is_some());
+
+            assert!(!config.sanitize());
+            assert!(!config.migrate_bundled(Some(Path::new(EXE_DIR))).changed);
+        }
+    }
+
+    #[test]
+    fn migration_restores_a_builtin_when_a_removed_video_was_showing() {
+        let mut config = Config {
+            seeded_examples: true,
+            current: "video".into(),
+            library: vec![library_item(
+                "video",
+                Kind::Mp4,
+                r"C:\App\wallpapers\subaru-awa-garage.3840x2160.mp4",
+            )],
+            ..Default::default()
+        };
+        config.migrate_bundled(Some(Path::new(r"C:\App")));
+        assert_eq!(config.current, "deskbloom-tidal-memory");
+        assert_eq!(config.library.len(), 1);
+    }
+
+    #[test]
+    fn builtins_register_once_and_stay_removed() {
+        let mut config = Config::default();
+        assert!(config.migrate_bundled(None).changed);
+        assert_eq!(config.library.len(), BUILTINS.len());
+        assert!(config.notice.is_none() && config.current.is_empty());
+        config.library.remove(0);
+        assert!(!config.sanitize());
+        assert!(!config.migrate_bundled(None).changed);
+        assert_eq!(config.library.len(), BUILTINS.len() - 1);
+        for builtin in &BUILTINS {
+            assert!(validate_safe_id(builtin.id));
+            assert!(!REMOVED_STARTER_WALLPAPERS.contains(&builtin.id));
+            assert!(builtin.spirv().is_some());
+        }
+    }
+
+    #[test]
+    fn next_visits_every_other_wallpaper_first() {
+        let order = |config: &Config| -> Vec<String> {
+            config
+                .next_candidates()
+                .map(|item| item.id.clone())
+                .collect()
+        };
+        let mut config = Config::default();
+        assert!(order(&config).is_empty());
+        config.library = ["a", "b", "c"]
+            .map(|id| library_item(id, Kind::Mp4, r"C:\a.mp4"))
+            .into();
+        assert_eq!(order(&config), ["a", "b", "c"]);
+        config.current = "b".into();
+        assert_eq!(order(&config), ["c", "a", "b"]);
+        config.current = "c".into();
+        assert_eq!(order(&config), ["a", "b", "c"]);
     }
 
     #[test]

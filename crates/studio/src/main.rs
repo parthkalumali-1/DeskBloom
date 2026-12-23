@@ -715,6 +715,9 @@ impl Studio {
                         self.notice = Some((error, true, Instant::now()));
                     } else if let Some(message) = reply.message {
                         self.notice = Some((message, false, Instant::now()));
+                    } else if let Some(notice) = self.snapshot.config.notice.clone() {
+                        self.notice = Some((notice, false, Instant::now()));
+                        self.command(Command::DismissNotice);
                     }
                 }
                 Err(error) => {
@@ -732,6 +735,10 @@ impl Studio {
     fn preview(&mut self, ui: &Ui, r: Rect, item: &Wallpaper, radius: egui::CornerRadius) {
         ui.painter()
             .rect_filled(r, radius, Color32::from_rgb(28, 22, 47));
+        // A thumbnail still being generated must not be cached as missing.
+        if item.thumbnail.is_none() {
+            self.previews.remove(&item.id);
+        }
         let bytes = self.previews.entry(item.id.clone()).or_insert_with(|| {
             item.thumbnail
                 .as_deref()
