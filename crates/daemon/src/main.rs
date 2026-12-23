@@ -526,6 +526,8 @@ struct Daemon {
     config: Config,
     display_list: Vec<Display>,
     engine: Option<Engine>,
+    /// Kept while shaders play, so a new wallpaper needs no second device.
+    gpu: Option<Arc<shader::Gpu>>,
     audio: Option<audio::Audio>,
     audio_wanted_at: Instant,
     sampler: telemetry::Sampler,
@@ -551,6 +553,7 @@ impl Daemon {
             config,
             display_list: Vec::new(),
             engine: None,
+            gpu: None,
             audio: None,
             audio_wanted_at: Instant::now(),
             sampler: telemetry::Sampler::new(),
@@ -584,6 +587,7 @@ impl Daemon {
         self.status = status;
         if status != RESUME_MESSAGE || !self.config.has_selection(&self.display_list) {
             self.engine.take();
+            self.gpu.take();
             self.audio.take();
             self.retry = None;
             self.retry_failures = 0;
@@ -602,7 +606,7 @@ impl Daemon {
         if self.engine.is_none()
             && (changed || layout_changed || self.retry.is_none_or(|at| Instant::now() >= at))
         {
-            match Engine::new(&self.config, &self.display_list, self.hwnd) {
+            match self.build_engine(&self.config.clone()) {
                 Ok(engine) => {
                     self.retry_failures = 0;
                     self.adopt(engine);
@@ -640,6 +644,15 @@ impl Daemon {
         }
         let wanted = self.audio_wanted();
         self.update_audio(wanted);
+    }
+
+    /// Open the wallpapers `config` asks for, on the graphics device in use.
+    fn build_engine(&mut self, config: &Config) -> Result<Engine> {
+        let mut gpu = self.gpu.take().filter(|gpu| !gpu.lost());
+        let engine = Engine::new(config, &self.display_list, self.hwnd, &mut gpu)?;
+        // Keep the device only while something draws with it.
+        self.gpu = gpu.filter(|_| engine.shaders(config).next().is_some());
+        Ok(engine)
     }
 
     /// Whether any visible wallpaper would use system audio right now.
@@ -684,7 +697,7 @@ impl Daemon {
         if !self.engine.as_mut().is_some_and(Engine::failure_retry_due) {
             return;
         }
-        let Ok(engine) = Engine::new(&self.config, &self.display_list, self.hwnd) else {
+        let Ok(engine) = self.build_engine(&self.config.clone()) else {
             return;
         };
         if self
@@ -736,7 +749,7 @@ impl Daemon {
             return;
         }
 
-        match Engine::new(&self.config, &self.display_list, self.hwnd) {
+        match self.build_engine(&self.config.clone()) {
             Ok(engine) => self.adopt(engine),
             Err(error) => {
                 self.proxy_failed
@@ -816,6 +829,7 @@ impl Daemon {
                 log_error(&detail);
                 self.error = Some(detail);
                 self.engine.take();
+                self.gpu.take();
                 self.retry = Some(now + Duration::from_secs(3));
             }
         }
@@ -1092,7 +1106,7 @@ impl Daemon {
         };
         let mut replacement_jobs = Vec::new();
         let replacement = if rebuild && !config.paused && config.has_selection(&self.display_list) {
-            match Engine::new(&config, &self.display_list, self.hwnd) {
+            match self.build_engine(&config) {
                 Ok(mut engine) => {
                     if let Some(failure) = applied
                         .as_ref()
@@ -1123,6 +1137,9 @@ impl Daemon {
         if rebuild {
             self.error = replacement.as_ref().and_then(Engine::failure_summary);
             self.engine = replacement;
+            if self.engine.is_none() {
+                self.gpu.take();
+            }
             self.retry = None;
             self.retry_failures = 0;
         }
@@ -1297,11 +1314,21 @@ fn import_files(paths: Vec<PathBuf>) -> Result<(Vec<Wallpaper>, Vec<String>)> {
 }
 
 fn builtin_thumbnails(items: &[Wallpaper]) -> Vec<(String, PathBuf)> {
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let gpu = match shader::Gpu::offscreen() {
+        Ok(gpu) => gpu,
+        Err(error) => {
+            log_error(&format!("Thumbnails: {error:#}"));
+            return Vec::new();
+        }
+    };
     let render = |item: &Wallpaper| -> Result<PathBuf> {
         let directory = config_dir()?.join("thumbnails");
         fs::create_dir_all(&directory)?;
         let thumbnail = thumbnail_file(&directory)?;
-        shader::thumbnail(item, &thumbnail)?;
+        shader::thumbnail(&gpu, item, &thumbnail)?;
         Ok(thumbnail.keep()?)
     };
     items
@@ -1363,7 +1390,7 @@ fn prepare_item(path: &Path, directory: &Path) -> Result<Wallpaper> {
         effects: None,
     };
     if item.kind.shader() {
-        shader::thumbnail(&item, &thumbnail)?;
+        shader::thumbnail(&shader::Gpu::offscreen()?, &item, &thumbnail)?;
     } else {
         (item.width, item.height, item.fps) = video::thumbnail(&path, &thumbnail)?;
     }
@@ -1413,7 +1440,12 @@ struct Engine {
 }
 
 impl Engine {
-    fn new(config: &Config, displays: &[Display], host: HWND) -> Result<Self> {
+    fn new(
+        config: &Config,
+        displays: &[Display],
+        host: HWND,
+        shared_gpu: &mut Option<Arc<shader::Gpu>>,
+    ) -> Result<Self> {
         let slot = shell::ensure_desktop_slot()?;
         let slot_desc = match slot {
             shell::DesktopSlot::WorkerW(_) => "WorkerW",
@@ -1439,22 +1471,13 @@ impl Engine {
         let mut proxy_jobs = Vec::new();
         let mut failures = Vec::new();
         let mut first_error = None;
-        let mut shared_gpu: Option<Arc<shader::Gpu>> = None;
         if config.scaling == Scaling::Span {
             let bounds = shell::span(displays).context("No connected display")?;
             let item = config
                 .wallpaper(&config.current)
                 .context("No wallpaper selected")?;
-            let (layer, job) = Self::layer(
-                host,
-                slot,
-                bounds,
-                config,
-                item,
-                true,
-                lite,
-                &mut shared_gpu,
-            )?;
+            let (layer, job) =
+                Self::layer(host, slot, bounds, config, item, true, lite, shared_gpu)?;
             layers.push(layer);
             proxy_jobs.extend(job);
         } else {
@@ -1470,7 +1493,7 @@ impl Engine {
                         item,
                         audio,
                         lite,
-                        &mut shared_gpu,
+                        shared_gpu,
                     ) {
                         Ok(layer) => layer,
                         Err(error) if error.is::<Unplayable>() => {
@@ -1576,9 +1599,7 @@ impl Engine {
             let (desktop_shader, gpu) =
                 shader::DesktopShader::new(shared_gpu.as_ref(), window.0, bounds, item, lite)
                     .with_context(unplayable)?;
-            if shared_gpu.is_none() {
-                *shared_gpu = Some(gpu);
-            }
+            *shared_gpu = Some(gpu);
             (LayerKind::Shader(Box::new(desktop_shader)), None)
         } else {
             // Weak GPUs get a lower proxy ceiling so decode stays cheap.

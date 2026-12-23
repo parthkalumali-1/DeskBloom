@@ -205,7 +205,7 @@ pub(crate) fn is_hwnd_occluded(wallpaper_hwnd: HWND) -> bool {
         unsafe extern "system" fn check_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
             // SAFETY: `lparam` points to stack-owned `Search` for the duration of `EnumWindows`.
             let search = unsafe { &mut *(lparam.0 as *mut Search) };
-            if hwnd == search.wallpaper_hwnd || is_deskbloom_window(hwnd) {
+            if hwnd == search.wallpaper_hwnd {
                 return BOOL(1);
             }
             if is_desktop_shell_window(hwnd) {
@@ -239,7 +239,8 @@ pub(crate) fn is_hwnd_occluded(wallpaper_hwnd: HWND) -> bool {
                     && win_rect.top <= search.target.top
                     && win_rect.right >= search.target.right
                     && win_rect.bottom >= search.target.bottom;
-                if covers_target && IsZoomed(hwnd).as_bool() {
+                // Asking which program owns a window is slow, so do it last.
+                if covers_target && IsZoomed(hwnd).as_bool() && !is_deskbloom_window(hwnd) {
                     search.occluded = true;
                     return BOOL(0);
                 }

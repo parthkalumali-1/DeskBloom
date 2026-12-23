@@ -4,13 +4,17 @@ use std::{
     fs,
     num::NonZeroIsize,
     path::Path,
-    sync::{Arc, mpsc},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail};
 use deskbloom_shared::{
-    Config, Kind, Scaling, Wallpaper,
+    Config, Kind, Scaling, Wallpaper, append_log,
     builtins::{Builtin, BuiltinCode},
     reactive::{
         Effects, PointerSample, Quality, REACTIVE_BYTES, REACTIVE_FLOATS, Reactive,
@@ -90,16 +94,49 @@ pub(crate) struct Gpu {
     pub(crate) adapter: Adapter,
     pub(crate) device: Device,
     pub(crate) queue: Queue,
+    lost: Arc<AtomicBool>,
 }
 
 impl Gpu {
-    pub(crate) fn instance() -> Instance {
+    fn instance(backends: Backends) -> Instance {
         let mut desc = InstanceDescriptor::new_without_display_handle();
-        desc.backends = Backends::DX12 | Backends::VULKAN | Backends::GL;
+        desc.backends = backends;
         Instance::new(desc)
     }
 
-    pub(crate) fn new(instance: Instance, surface: Option<&Surface<'_>>) -> Result<Self> {
+    /// Open a device, and the surface it draws to if `surface` makes one.
+    ///
+    /// Direct3D 12 comes first and alone: only it can stretch a smaller picture
+    /// over the display, and each further backend loads another driver.
+    fn open(
+        surface: impl Fn(&Instance) -> Result<Option<Surface<'static>>>,
+    ) -> Result<(Self, Option<Surface<'static>>)> {
+        let attempt = |backends| -> Result<_> {
+            let instance = Self::instance(backends);
+            let surface = surface(&instance)?;
+            Ok((Self::new(instance, surface.as_ref())?, surface))
+        };
+        let direct3d = attempt(Backends::DX12);
+        if let Ok((gpu, _)) = &direct3d
+            && gpu.adapter.get_info().device_type != DeviceType::Cpu
+        {
+            return direct3d;
+        }
+        drop(direct3d);
+        attempt(Backends::DX12 | Backends::VULKAN | Backends::GL)
+    }
+
+    /// A device that draws to no window, for thumbnails.
+    pub(crate) fn offscreen() -> Result<Self> {
+        Ok(Self::open(|_| Ok(None))?.0)
+    }
+
+    /// Whether the driver dropped this device, so a new one is needed.
+    pub(crate) fn lost(&self) -> bool {
+        self.lost.load(Ordering::Relaxed)
+    }
+
+    fn new(instance: Instance, surface: Option<&Surface<'_>>) -> Result<Self> {
         let adapter = pollster::block_on(instance.request_adapter(&RequestAdapterOptions {
             power_preference: PowerPreference::LowPower,
             compatible_surface: surface,
@@ -146,11 +183,15 @@ impl Gpu {
                 ..Default::default()
             }))
         })?;
+        let lost = Arc::new(AtomicBool::new(false));
+        let flag = lost.clone();
+        device.set_device_lost_callback(move |_, _| flag.store(true, Ordering::Relaxed));
         Ok(Self {
             instance,
             adapter,
             device,
             queue,
+            lost,
         })
     }
 }
@@ -401,17 +442,35 @@ impl DesktopShader {
     ) -> Result<(Self, Arc<Gpu>)> {
         let hwnd_raw = hwnd;
         let hwnd = NonZeroIsize::new(hwnd.0 as isize).context("Missing desktop window")?;
-        let instance = shared_gpu.map_or_else(Gpu::instance, |g| g.instance.clone());
-        // SAFETY: The window and renderer outlive this surface.
-        let surface = unsafe {
-            instance.create_surface_unsafe(SurfaceTargetUnsafe::RawHandle {
-                raw_display_handle: Some(RawDisplayHandle::Windows(WindowsDisplayHandle::new())),
-                raw_window_handle: RawWindowHandle::Win32(Win32WindowHandle::new(hwnd)),
-            })
-        }?;
-        let gpu = match shared_gpu {
-            Some(existing) if existing.adapter.is_surface_supported(&surface) => existing.clone(),
-            _ => Arc::new(Gpu::new(instance, Some(&surface))?),
+        let create_surface = |instance: &Instance| -> Result<Surface<'static>> {
+            // SAFETY: The window and renderer outlive this surface.
+            Ok(unsafe {
+                instance.create_surface_unsafe(SurfaceTargetUnsafe::RawHandle {
+                    raw_display_handle: Some(
+                        RawDisplayHandle::Windows(WindowsDisplayHandle::new()),
+                    ),
+                    raw_window_handle: RawWindowHandle::Win32(Win32WindowHandle::new(hwnd)),
+                })
+            }?)
+        };
+        let shared = shared_gpu.and_then(|gpu| {
+            let surface = create_surface(&gpu.instance).ok()?;
+            gpu.adapter
+                .is_surface_supported(&surface)
+                .then(|| (gpu.clone(), surface))
+        });
+        let (gpu, surface) = match shared {
+            Some(shared) => shared,
+            None => {
+                let (gpu, surface) = Gpu::open(|instance| create_surface(instance).map(Some))?;
+                let info = gpu.adapter.get_info();
+                append_log(
+                    "daemon.log",
+                    "INFO",
+                    &format!("Drawing with {} ({:?})", info.name, info.backend),
+                );
+                (Arc::new(gpu), surface.context("Missing desktop surface")?)
+            }
         };
         let info = gpu.adapter.get_info();
         if info.backend == Backend::Gl {
@@ -651,11 +710,10 @@ pub fn adjustable(item: &Wallpaper) -> bool {
     item.inputs().reactive && item.effects().quality == Quality::Auto
 }
 
-pub fn thumbnail(item: &Wallpaper, path: &Path) -> Result<()> {
-    let gpu = Gpu::new(Gpu::instance(), None)?;
+pub fn thumbnail(gpu: &Gpu, item: &Wallpaper, path: &Path) -> Result<()> {
     let effects = Effects::default();
     let reactive = Reactive::showcase(&effects).uniforms(&effects, 1.0);
-    let pixels = render_still(&gpu, item, reactive)?;
+    let pixels = render_still(gpu, item, reactive)?;
     save_png(path, STILL[0], STILL[1], &pixels)
 }
 
@@ -761,7 +819,7 @@ mod tests {
     /// software renderer, which goes through the same shader compiler as a GPU.
     #[test]
     fn builtins_draw_and_react_to_each_input_they_claim() {
-        let gpu = Gpu::new(Gpu::instance(), None).unwrap();
+        let gpu = Gpu::offscreen().unwrap();
         println!("adapter: {:?}", gpu.adapter.get_info());
         let effects = Effects::default();
         let settle = |pointer: bool, audio: bool| {

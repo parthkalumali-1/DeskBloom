@@ -126,6 +126,18 @@ fn poll_ready_future<F: std::future::Future>(future: F) -> F::Output {
 }
 
 fn probe_wgpu_backends() -> wgpu::Backends {
+    // Direct3D 12 is preferred anyway, and loading a second driver costs memory.
+    let mut desc =
+        eframe::egui_wgpu::WgpuSetupCreateNew::without_display_handle().instance_descriptor;
+    desc.backends = wgpu::Backends::DX12;
+    let direct3d =
+        poll_ready_future(wgpu::Instance::new(desc).enumerate_adapters(wgpu::Backends::DX12));
+    if direct3d
+        .iter()
+        .any(|adapter| adapter.get_info().device_type != wgpu::DeviceType::Cpu)
+    {
+        return wgpu::Backends::DX12;
+    }
     let mut desc =
         eframe::egui_wgpu::WgpuSetupCreateNew::without_display_handle().instance_descriptor;
     desc.backends = wgpu::Backends::DX12 | wgpu::Backends::VULKAN;
