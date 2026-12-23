@@ -166,8 +166,14 @@ impl Gpu {
         let memory_hints = MemoryHints::Manual {
             suballocated_device_memory_block_size: 4 * 1024 * 1024..16 * 1024 * 1024,
         };
+        // The default sets aside room for a million bindings, about 32 MB.
+        let limits = |base: Limits| Limits {
+            max_non_sampler_bindings: 1024,
+            ..base
+        };
         let (device, queue) = pollster::block_on(adapter.request_device(&DeviceDescriptor {
             required_features,
+            required_limits: limits(Limits::default()),
             // SAFETY: Passthrough shaders only run validated local HLSL compiled by D3DCompile.
             experimental_features: unsafe { ExperimentalFeatures::enabled() },
             memory_hints: memory_hints.clone(),
@@ -176,7 +182,9 @@ impl Gpu {
         .or_else(|_| {
             pollster::block_on(adapter.request_device(&DeviceDescriptor {
                 required_features,
-                required_limits: Limits::downlevel_defaults().using_resolution(adapter.limits()),
+                required_limits: limits(
+                    Limits::downlevel_defaults().using_resolution(adapter.limits()),
+                ),
                 // SAFETY: Passthrough shaders only run validated local HLSL compiled by D3DCompile.
                 experimental_features: unsafe { ExperimentalFeatures::enabled() },
                 memory_hints,
@@ -198,10 +206,14 @@ impl Gpu {
 
 pub struct Shader {
     pipeline: RenderPipeline,
+    /// The common values, then the reactive ones at `REACTIVE_OFFSET` if used.
     uniforms: Buffer,
-    reactive: Option<Buffer>,
     group: BindGroup,
 }
+
+const COMMON_BYTES: u64 = 80;
+/// Every graphics card accepts a binding that starts at a multiple of 256.
+const REACTIVE_OFFSET: u64 = 256;
 
 /// Values for one frame; the second block exists only for reactive built-ins.
 type FrameData = ([f32; 20], Option<[f32; REACTIVE_FLOATS]>);
@@ -263,33 +275,27 @@ impl Shader {
                 }
             }
         };
+        let mut blocks = vec![(0, COMMON_BYTES)];
+        if item.inputs().reactive {
+            blocks.push((REACTIVE_OFFSET, REACTIVE_BYTES));
+        }
         let uniforms = d.create_buffer(&BufferDescriptor {
             label: Some("Wallpaper uniforms"),
-            size: 80,
+            size: blocks.iter().map(|(at, size)| at + size).max().unwrap_or(0),
             usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let reactive = item.inputs().reactive.then(|| {
-            d.create_buffer(&BufferDescriptor {
-                label: Some("Reactive uniforms"),
-                size: REACTIVE_BYTES,
-                usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            })
-        });
-        let buffers: Vec<&Buffer> = std::iter::once(&uniforms).chain(&reactive).collect();
-        let bindings: Vec<_> = (0..).zip(&buffers).collect();
         let layout = d.create_bind_group_layout(&BindGroupLayoutDescriptor {
             label: None,
-            entries: &bindings
-                .iter()
-                .map(|(binding, buffer)| BindGroupLayoutEntry {
-                    binding: *binding,
+            entries: &(0..)
+                .zip(&blocks)
+                .map(|(binding, (_, size))| BindGroupLayoutEntry {
+                    binding,
                     visibility: ShaderStages::FRAGMENT,
                     ty: BindingType::Buffer {
                         ty: BufferBindingType::Uniform,
                         has_dynamic_offset: false,
-                        min_binding_size: BufferSize::new(buffer.size()),
+                        min_binding_size: BufferSize::new(*size),
                     },
                     count: None,
                 })
@@ -298,11 +304,15 @@ impl Shader {
         let group = d.create_bind_group(&BindGroupDescriptor {
             label: None,
             layout: &layout,
-            entries: &bindings
-                .iter()
-                .map(|(binding, buffer)| BindGroupEntry {
-                    binding: *binding,
-                    resource: buffer.as_entire_binding(),
+            entries: &(0..)
+                .zip(&blocks)
+                .map(|(binding, (offset, size))| BindGroupEntry {
+                    binding,
+                    resource: BindingResource::Buffer(BufferBinding {
+                        buffer: &uniforms,
+                        offset: *offset,
+                        size: BufferSize::new(*size),
+                    }),
                 })
                 .collect::<Vec<_>>(),
         });
@@ -338,18 +348,19 @@ impl Shader {
         Ok(Self {
             pipeline,
             uniforms,
-            reactive,
             group,
         })
     }
 
     fn draw(&self, gpu: &Gpu, target: &Texture, data: &FrameData, encoder: &mut CommandEncoder) {
-        gpu.queue
-            .write_buffer(&self.uniforms, 0, bytemuck::cast_slice(&data.0));
-        if let (Some(buffer), Some(values)) = (&self.reactive, &data.1) {
-            gpu.queue
-                .write_buffer(buffer, 0, bytemuck::cast_slice(values));
+        // Each write costs a temporary buffer, so send both blocks in one.
+        let mut bytes = [0u8; (REACTIVE_OFFSET + REACTIVE_BYTES) as usize];
+        let length = (self.uniforms.size() as usize).min(bytes.len());
+        bytes[..COMMON_BYTES as usize].copy_from_slice(bytemuck::cast_slice(&data.0));
+        if let Some(values) = &data.1 {
+            bytes[REACTIVE_OFFSET as usize..].copy_from_slice(bytemuck::cast_slice(values));
         }
+        gpu.queue.write_buffer(&self.uniforms, 0, &bytes[..length]);
         let view = target.create_view(&TextureViewDescriptor::default());
         let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
             color_attachments: &[Some(RenderPassColorAttachment {
