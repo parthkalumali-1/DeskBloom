@@ -113,7 +113,16 @@ impl Governor {
         // 45% for a background wallpaper is excessive.
         let stressed = gpu_busy.is_some_and(|gpu| gpu > 45.0) || frame_cost > frame_period * 2;
         let idle = gpu_busy.is_none_or(|gpu| gpu < 20.0) && frame_cost < frame_period;
-        let busy = stressed || gpu_busy.is_some_and(|gpu| gpu > 18.0);
+        // A power-saving GPU looks busy at a low clock, so the first step down
+        // comes early and the visible second one only under real load.
+        let (limit, room) = if self.detail > 0.75 {
+            (18.0, 0.0)
+        } else if self.detail > 0.5 {
+            (30.0, 7.0)
+        } else {
+            (100.0, 13.0)
+        };
+        let busy = stressed || gpu_busy.is_some_and(|gpu| gpu > limit);
         if adjustable && busy && self.detail > 0.5 {
             self.detail -= 0.25;
             self.last_adjust = Some(Instant::now());
@@ -124,7 +133,7 @@ impl Governor {
             self.scale = (self.scale * 2.0).min(1.0);
             self.last_adjust = Some(Instant::now());
         } else if self.detail < 1.0
-            && gpu_busy.is_none_or(|gpu| gpu < 7.0)
+            && gpu_busy.is_none_or(|gpu| gpu < room)
             && frame_cost < frame_period
             && last.elapsed() >= Duration::from_secs(20)
         {
@@ -446,5 +455,32 @@ fn battery_saver_on() -> bool {
         // Only hold when Windows Battery/Energy Saver is actually active (SystemStatusFlag bit 0),
         // not merely whenever a laptop is unplugged from AC power.
         status.BatteryFlag != 255 && (status.SystemStatusFlag & 1) != 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Detail after half a minute of a load that follows the pixel count.
+    fn settle(governor: &mut Governor, full_load: f64) -> f32 {
+        for _ in 0..4 {
+            governor.last_adjust = Instant::now().checked_sub(Duration::from_secs(21));
+            let load = full_load * f64::from(governor.detail).powi(2);
+            let frame = Duration::from_millis(16);
+            governor.feed(Some(load), frame / 4, frame, true);
+        }
+        governor.detail
+    }
+
+    #[test]
+    fn detail_follows_the_load_and_comes_back() {
+        let mut governor = Governor::new();
+        assert_eq!(settle(&mut governor, 10.0), 1.0);
+        assert_eq!(settle(&mut governor, 38.0), 0.75);
+        assert_eq!(settle(&mut governor, 38.0), 0.75);
+        assert_eq!(settle(&mut governor, 80.0), 0.5);
+        assert_eq!(settle(&mut governor, 38.0), 0.75);
+        assert_eq!(settle(&mut governor, 10.0), 1.0);
     }
 }
