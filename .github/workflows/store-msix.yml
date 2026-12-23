@@ -24,9 +24,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: Four-part MSIX version (for example 0.1.21.0)
+        description: Four-part MSIX version (for example 0.1.22.0)
         required: true
-        default: '0.1.21.0'
+        default: '0.1.22.0'
         type: string
 
 permissions:
@@ -53,9 +53,9 @@ jobs:
       - name: Install Rust
         shell: pwsh
         run: |
-          rustup toolchain install stable --profile minimal --component rustfmt
-          rustup default stable
-          rustup target add x86_64-pc-windows-msvc
+          # Version, components and target come from rust-toolchain.toml.
+          rustup toolchain install
+          rustc --version
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -69,9 +69,13 @@ jobs:
       - name: Build Store MSIX
         shell: pwsh
         env:
-          MSIX_VERSION: ${{ inputs.version || '0.1.21.0' }}
+          MSIX_VERSION: ${{ inputs.version || '0.1.22.0' }}
         run: |
           ./packaging/msix/build-msix.ps1 -Version $env:MSIX_VERSION
+
+      - name: Test upgrade from 0.1.21
+        shell: pwsh
+        run: ./installer/test-upgrade.ps1
 
       - name: Upload MSIX artifact
         uses: actions/upload-artifact@v4

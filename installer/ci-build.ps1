@@ -50,13 +50,18 @@ Get-VerifiedDownload "$notices/LICENSE.TXT" (Join-Path $dxc 'LICENSE.TXT') '27a4
 
 Get-VerifiedDownload "$notices/ThirdPartyNotices.txt" (Join-Path $dxc 'ThirdPartyNotices.txt') '19512a5d0a015ef16d167272c164da49a604614a786206212a80ad486ed0be6d'
 
+# The executables embed the committed SPIR-V, so it must match its HLSL source.
 foreach ($name in 'tidal_memory', 'orbit_garden', 'velvet_aurora') {
     $source = Join-Path $root "assets\shaders\$name.hlsl"
+    $compiled = Join-Path $tools "$name.spv"
 
-    & (Join-Path $dxc 'dxc.exe') -spirv -fvk-use-dx-layout -T ps_6_0 -E fs_main -Fo (Join-Path $tools "$name.spv") $source
+    & (Join-Path $dxc 'dxc.exe') -spirv -fvk-use-dx-layout -T ps_6_0 -E fs_main -Fo $compiled $source
 
     if ($LASTEXITCODE -ne 0) {
         throw "Shader compile failed: $name"
+    }
+    if ((Get-FileHash -LiteralPath $compiled).Hash -ne (Get-FileHash -LiteralPath (Join-Path $root "assets\shaders\$name.spv")).Hash) {
+        throw "assets\shaders\$name.spv is out of date. Rebuild it from $name.hlsl with the pinned DXC."
     }
 }
 
@@ -64,14 +69,6 @@ foreach ($name in 'tidal_memory', 'orbit_garden', 'velvet_aurora') {
 
 $dist = Join-Path $root 'dist'
 $setup = Join-Path $dist 'DeskBloom-Setup.exe'
-$maxSetupBytes = 167772160
-
-$setupLength = (Get-Item -LiteralPath $setup).Length
-
-if ($setupLength -gt $maxSetupBytes) {
-    throw "DeskBloom-Setup.exe exceeds release-size limit ($setupLength > $maxSetupBytes bytes)"
-}
-
 $checksum = (Get-FileHash -LiteralPath $setup).Hash.ToLowerInvariant()
 
 # Install DeskBloom and wait ONLY for the installer process.

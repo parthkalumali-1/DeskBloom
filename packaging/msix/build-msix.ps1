@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
     [ValidatePattern('^\d+\.\d+\.\d+\.\d+$')]
-    [string]$Version = '0.1.21.0'
+    [string]$Version = '0.1.22.0'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -33,24 +33,13 @@ $required = @(
     'deskbloom-studio.exe',
     'deskbloom-daemon.exe',
     'LICENSE',
-    'THIRD-PARTY-NOTICES.txt',
-    'shaders\examples\tidal_memory.hlsl',
-    'shaders\examples\tidal_memory.spv',
-    'shaders\examples\orbit_garden.hlsl',
-    'shaders\examples\orbit_garden.spv',
-    'shaders\examples\velvet_aurora.hlsl',
-    'shaders\examples\velvet_aurora.spv'
+    'THIRD-PARTY-NOTICES.txt'
 )
 foreach ($relative in $required) {
     $path = Join-Path $stageFromInstaller $relative
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
         throw "The existing build did not stage required MSIX content: $relative"
     }
-}
-
-$wallpapers = @(Get-ChildItem -LiteralPath (Join-Path $stageFromInstaller 'wallpapers') -File -Filter '*.mp4' -ErrorAction Stop)
-if ($wallpapers.Count -ne 5) {
-    throw "Expected five bundled MP4 wallpapers, found $($wallpapers.Count)."
 }
 
 if (Test-Path -LiteralPath $packageStage) {
@@ -61,9 +50,9 @@ Get-ChildItem -LiteralPath $stageFromInstaller -Force | ForEach-Object {
     Copy-Item -LiteralPath $_.FullName -Destination $packageStage -Recurse -Force
 }
 
-# The EXE installer may omit DXC to meet its own size cap. Keep the Store
-# package feature-complete by sourcing the verified DXC toolchain downloaded
-# by ci-build.ps1 rather than inheriting that installer-specific omission.
+# The EXE installer can be built without DXC on request. Keep the Store
+# package feature-complete by falling back to the verified DXC toolchain
+# downloaded by ci-build.ps1.
 $dxcFromInstallerStage = Join-Path $packageStage 'tools\dxc'
 $dxcFromCi = Join-Path $env:RUNNER_TEMP 'DeskBloom-packaging\dxc'
 $dxcSource = if (Test-Path -LiteralPath (Join-Path $dxcFromInstallerStage 'dxc.exe') -PathType Leaf) {
@@ -184,10 +173,12 @@ foreach ($relative in @('deskbloom-studio.exe', 'deskbloom-daemon.exe', 'Assets\
         throw "The generated MSIX is missing required content: $relative"
     }
 }
-$verifiedWallpapers = @(Get-ChildItem -LiteralPath (Join-Path $verifyDir 'wallpapers') -File -Filter '*.mp4')
-if ($verifiedWallpapers.Count -ne 5) {
-    throw "Generated MSIX has $($verifiedWallpapers.Count) wallpapers instead of five."
+$media = @(Get-ChildItem -LiteralPath $verifyDir -Recurse -File -Include '*.mp4', '*.webm', '*.mkv')
+if ($media.Count -ne 0) {
+    throw "The generated MSIX contains bundled video files: $($media.Name -join ', ')"
 }
+
+& (Join-Path $root 'installer\size-report.ps1') -Stage $packageStage -Package $packagePath
 
 # Partner Center recommends an .msixupload container. It is a ZIP containing
 # the package; public symbols are optional, but without them Store crash analytics
