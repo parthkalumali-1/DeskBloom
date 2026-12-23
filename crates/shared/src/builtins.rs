@@ -59,7 +59,7 @@ const MOUSE_AND_AUDIO: Inputs = Inputs {
     reactive: true,
 };
 
-pub const BUILTINS: [Builtin; 8] = [
+pub const BUILTINS: [Builtin; 10] = [
     Builtin {
         id: "deskbloom-tidal-memory",
         title: "Tidal Memory",
@@ -123,6 +123,23 @@ pub const BUILTINS: [Builtin; 8] = [
         inputs: MOUSE_AND_AUDIO,
         legacy_file: None,
         source: reactive!("neon_current.wgsl"),
+    },
+    Builtin {
+        id: "deskbloom-block-grid",
+        title: "Block Grid",
+        inputs: Inputs {
+            audio: false,
+            ..MOUSE_AND_AUDIO
+        },
+        legacy_file: None,
+        source: reactive!("block_grid.wgsl"),
+    },
+    Builtin {
+        id: "deskbloom-pulse-orb",
+        title: "Pulse Orb",
+        inputs: MOUSE_AND_AUDIO,
+        legacy_file: None,
+        source: reactive!("pulse_orb.wgsl"),
     },
 ];
 

@@ -1460,7 +1460,7 @@ mod tests {
         assert!(config.migrate_bundled(None).changed);
         assert_eq!(config.library.len(), BUILTINS.len());
         assert_eq!(config.library[0].id, "deskbloom-quiet-valley");
-        assert!(config.notice.as_deref().is_some_and(|n| n.starts_with('5')));
+        assert!(config.notice.as_deref().is_some_and(|n| n.starts_with('7')));
     }
 
     #[test]

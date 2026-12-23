@@ -11,7 +11,7 @@ DeskBloom is a Windows live wallpaper studio written in Rust. It plays your vide
 - Play local MP4, WebM, and MKV videos as desktop wallpapers.
 - Import HLSL and WGSL shaders, with validation before applying them.
 - Start with three original DeskBloom shader scenes: Tidal Memory, Orbit Garden, and Velvet Aurora.
-- Play with five original interactive wallpapers that react to the mouse: Quiet Valley, Resonance, Emberfield, Polar Veil, and Neon Current. All except Quiet Valley can also move with the audio your PC is playing. Audio reactions are off until you turn them on, and never use the microphone.
+- Play with seven original interactive wallpapers that react to the mouse: Quiet Valley, Resonance, Emberfield, Polar Veil, Neon Current, Block Grid, and Pulse Orb. All except Quiet Valley and Block Grid can also move with the audio your PC is playing. Audio reactions are off until you turn them on, and never use the microphone.
 - Set wallpapers per display or span one scene across monitors.
 - Adjust playback, frame rate, scaling, audio response, and automatic pausing.
 - Keep playback running in the background engine with system tray controls.
