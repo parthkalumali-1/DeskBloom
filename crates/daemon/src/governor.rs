@@ -54,7 +54,7 @@ const HOLD_POLL_INTERVAL: Duration = Duration::from_millis(250);
 pub struct Governor {
     /// Multiplier applied to the configured FPS; 1.0 is the full rate.
     scale: f32,
-    /// Render size and detail for reactive wallpapers on automatic quality.
+    /// Render size and detail for built-in shaders on automatic quality.
     detail: f32,
     #[allow(clippy::option_option)]
     last_adjust: Option<Instant>,
@@ -113,7 +113,7 @@ impl Governor {
         // 45% for a background wallpaper is excessive.
         let stressed = gpu_busy.is_some_and(|gpu| gpu > 45.0) || frame_cost > frame_period * 2;
         let idle = gpu_busy.is_none_or(|gpu| gpu < 20.0) && frame_cost < frame_period;
-        let busy = stressed || gpu_busy.is_some_and(|gpu| gpu > 30.0);
+        let busy = stressed || gpu_busy.is_some_and(|gpu| gpu > 18.0);
         if adjustable && busy && self.detail > 0.5 {
             self.detail -= 0.25;
             self.last_adjust = Some(Instant::now());
@@ -124,7 +124,7 @@ impl Governor {
             self.scale = (self.scale * 2.0).min(1.0);
             self.last_adjust = Some(Instant::now());
         } else if self.detail < 1.0
-            && gpu_busy.is_none_or(|gpu| gpu < 12.0)
+            && gpu_busy.is_none_or(|gpu| gpu < 7.0)
             && frame_cost < frame_period
             && last.elapsed() >= Duration::from_secs(20)
         {

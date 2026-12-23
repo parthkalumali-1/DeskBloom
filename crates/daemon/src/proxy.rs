@@ -1,6 +1,7 @@
 use std::{
+    ffi::OsString,
     fs::{self, OpenOptions},
-    os::windows::{ffi::OsStrExt, process::CommandExt},
+    os::windows::{ffi::OsStrExt, io::AsRawHandle, process::CommandExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -8,7 +9,15 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use windows::{
-    Win32::{Media::MediaFoundation::*, System::Com::StructuredStorage::PROPVARIANT},
+    Win32::{
+        Foundation::{CloseHandle, HANDLE},
+        Media::MediaFoundation::*,
+        System::{
+            Com::StructuredStorage::PROPVARIANT,
+            JobObjects::*,
+            Threading::{CREATE_NO_WINDOW, IDLE_PRIORITY_CLASS},
+        },
+    },
     core::{BOOL, GUID, Interface, PCWSTR},
 };
 
@@ -25,6 +34,112 @@ pub(crate) struct Job {
     pub width: u32,
     pub height: u32,
     pub fps: f32,
+}
+
+/// Starts this program as a video converter instead of the wallpaper engine.
+pub(crate) const WORKER_ARGUMENT: &str = "--build-proxy";
+/// Most of the processor a conversion may use, in hundredths of a percent.
+const WORKER_CPU: u32 = 25 * 100;
+
+impl Job {
+    fn to_args(&self) -> [OsString; 6] {
+        [
+            WORKER_ARGUMENT.into(),
+            self.source.clone().into(),
+            self.cache.clone().into(),
+            self.width.to_string().into(),
+            self.height.to_string().into(),
+            self.fps.to_string().into(),
+        ]
+    }
+
+    /// Read back what `to_args` wrote, after the first argument.
+    pub(crate) fn from_args(mut args: impl Iterator<Item = OsString>) -> Result<Self> {
+        let mut next = || args.next().context("Incomplete video conversion request");
+        let (source, cache) = (next()?.into(), next()?.into());
+        let mut number = || -> Result<String> {
+            next()?
+                .into_string()
+                .ok()
+                .context("Invalid video conversion request")
+        };
+        Ok(Self {
+            wallpaper_id: String::new(),
+            source,
+            cache,
+            width: number()?.parse()?,
+            height: number()?.parse()?,
+            fps: number()?.parse()?,
+        })
+    }
+}
+
+/// A group of processes that shares a processor limit and ends with this one.
+struct Limited(HANDLE);
+
+impl Limited {
+    fn new() -> Result<Self> {
+        // SAFETY: Both structures are live, and their sizes are passed with them.
+        unsafe {
+            let group = Self(CreateJobObjectW(None, PCWSTR::null())?);
+            let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            SetInformationJobObject(
+                group.0,
+                JobObjectExtendedLimitInformation,
+                (&raw const limits).cast(),
+                size_of_val(&limits) as u32,
+            )?;
+            let mut rate = JOBOBJECT_CPU_RATE_CONTROL_INFORMATION {
+                ControlFlags: JOB_OBJECT_CPU_RATE_CONTROL_ENABLE
+                    | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP,
+                ..Default::default()
+            };
+            rate.Anonymous.CpuRate = WORKER_CPU;
+            // Low priority still applies where Windows refuses a limit.
+            let _ = SetInformationJobObject(
+                group.0,
+                JobObjectCpuRateControlInformation,
+                (&raw const rate).cast(),
+                size_of_val(&rate) as u32,
+            );
+            Ok(group)
+        }
+    }
+}
+
+impl Drop for Limited {
+    fn drop(&mut self) {
+        // SAFETY: This owns the handle.
+        let _ = unsafe { CloseHandle(self.0) };
+    }
+}
+
+/// Convert in a separate low-priority process. The media libraries use their
+/// own threads at normal speed, and keep memory that only ends with a process.
+pub(crate) fn build_in_background(job: &Job) -> Result<()> {
+    let group = Limited::new().context("Limit the video converter")?;
+    let mut child = Command::new(std::env::current_exe()?)
+        .args(job.to_args())
+        .creation_flags(CREATE_NO_WINDOW.0 | IDLE_PRIORITY_CLASS.0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("Start the video converter")?;
+    // SAFETY: Both handles are live.
+    if let Err(error) = unsafe { AssignProcessToJobObject(group.0, HANDLE(child.as_raw_handle())) }
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(error).context("Limit the video converter");
+    }
+    let output = child.wait_with_output()?;
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr);
+        bail!("{} ({})", detail.trim(), output.status);
+    }
+    Ok(())
 }
 
 pub(crate) struct Plan {
@@ -154,7 +269,6 @@ fn find_ffmpeg() -> Option<PathBuf> {
 }
 
 fn encode_with_ffmpeg(ffmpeg: &Path, job: &Job, output: &Path) -> Result<()> {
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let source = deskbloom_shared::validate_local_file(&job.source, None)?;
     let vf = format!(
         "scale={}:{}:flags=bilinear,format=yuv420p",
@@ -195,7 +309,7 @@ fn encode_with_ffmpeg(ffmpeg: &Path, job: &Job, output: &Path) -> Result<()> {
             "mp4",
         ])
         .arg(output)
-        .creation_flags(CREATE_NO_WINDOW)
+        .creation_flags(CREATE_NO_WINDOW.0)
         .stdin(Stdio::null())
         .output()
         .context("Launch ffmpeg.exe fallback")?;
@@ -362,5 +476,30 @@ fn wait_for_encoding(session: &IMFMediaSession) -> Result<()> {
             }
             bail!("Media Foundation closed the transcode session before encoding finished.");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_job_survives_the_trip_through_arguments() {
+        let job = Job {
+            wallpaper_id: String::new(),
+            source: r"C:\Videos\Été 1.mp4".into(),
+            cache: r"C:\Cache\a b.mp4".into(),
+            width: 1920,
+            height: 1080,
+            fps: 29.97,
+        };
+        let read = Job::from_args(job.to_args().into_iter().skip(1)).unwrap();
+        assert_eq!(format!("{read:?}"), format!("{job:?}"));
+        assert!(Job::from_args(job.to_args().into_iter().skip(2)).is_err());
+    }
+
+    #[test]
+    fn windows_accepts_the_converter_limits() {
+        Limited::new().unwrap();
     }
 }

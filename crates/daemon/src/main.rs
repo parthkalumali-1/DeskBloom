@@ -108,6 +108,7 @@ fn run() -> Result<()> {
             let _ = send(&Command::Exit);
             return Ok(());
         }
+        Some(proxy::WORKER_ARGUMENT) => return proxy::build(&proxy::Job::from_args(args)?),
         Some(_) => bail!("Unknown DeskBloom command"),
         None => {}
     }
@@ -207,7 +208,8 @@ fn run() -> Result<()> {
                     let background = unsafe {
                         SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN).is_ok()
                     };
-                    let result = proxy::build(&job).map_err(|error| format!("{error:#}"));
+                    let result =
+                        proxy::build_in_background(&job).map_err(|error| format!("{error:#}"));
                     if background {
                         // SAFETY: Ends the background mode started above on this thread.
                         let _ = unsafe {

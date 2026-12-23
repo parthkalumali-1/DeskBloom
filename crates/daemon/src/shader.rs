@@ -602,7 +602,7 @@ impl DesktopShader {
         let pointer = inputs.pointer.filter(|_| mouse_on);
         let audio = inputs.audio.filter(|_| audio_on);
         let detail = effects.quality.detail(automatic);
-        if self.reactive.is_some() {
+        if self.builtin {
             self.set_detail(detail);
         }
 
@@ -659,7 +659,13 @@ impl DesktopShader {
         let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
         self.shader
             .draw(&self.gpu, &frame.texture, &(data, reactive), &mut encoder);
-        self.gpu.queue.submit([encoder.finish()]);
+        let submitted = self.gpu.queue.submit([encoder.finish()]);
+        // Sleep until the picture is done. Presenting sooner makes some drivers
+        // check for it again and again, which costs processor time.
+        let _ = self.gpu.device.poll(PollType::Wait {
+            submission_index: submitted,
+            timeout: Some(Duration::from_millis(100)),
+        });
         self.gpu.queue.present(frame);
         Ok(())
     }
@@ -718,7 +724,7 @@ impl Pointer {
 
 /// Whether the governor may lower this wallpaper's detail to save GPU time.
 pub fn adjustable(item: &Wallpaper) -> bool {
-    item.inputs().reactive && item.effects().quality == Quality::Auto
+    item.kind.builtin() && item.effects().quality == Quality::Auto
 }
 
 pub fn thumbnail(gpu: &Gpu, item: &Wallpaper, path: &Path) -> Result<()> {
