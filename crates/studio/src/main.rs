@@ -17,8 +17,8 @@ use std::{
 };
 
 use deskbloom_shared::{
-    Command, Config, Reply, Snapshot, Wallpaper, append_log, config_dir, dpi_awareness, send,
-    updater, validate_thumbnail_path,
+    Command, Config, Reply, Snapshot, Wallpaper, append_log, config_dir, dpi_awareness,
+    is_packaged, send, updater, validate_thumbnail_path,
 };
 use eframe::egui::{
     self, Align2, Color32, Context, Image, Rect, Stroke, StrokeKind, Ui, Vec2, ViewportCommand,
@@ -707,7 +707,7 @@ impl Studio {
                     self.snapshot = reply.snapshot;
                     if !self.auto_check_sent {
                         self.auto_check_sent = true;
-                        if auto_update {
+                        if auto_update && !is_packaged() {
                             self.trigger_update_check(false, true);
                         }
                     }
@@ -715,6 +715,9 @@ impl Studio {
                         self.notice = Some((error, true, Instant::now()));
                     } else if let Some(message) = reply.message {
                         self.notice = Some((message, false, Instant::now()));
+                    } else if let Some(notice) = self.snapshot.config.notice.clone() {
+                        self.notice = Some((notice, false, Instant::now()));
+                        self.command(Command::DismissNotice);
                     }
                 }
                 Err(error) => {
@@ -732,6 +735,10 @@ impl Studio {
     fn preview(&mut self, ui: &Ui, r: Rect, item: &Wallpaper, radius: egui::CornerRadius) {
         ui.painter()
             .rect_filled(r, radius, Color32::from_rgb(28, 22, 47));
+        // A thumbnail still being generated must not be cached as missing.
+        if item.thumbnail.is_none() {
+            self.previews.remove(&item.id);
+        }
         let bytes = self.previews.entry(item.id.clone()).or_insert_with(|| {
             item.thumbnail
                 .as_deref()
@@ -885,7 +892,7 @@ impl eframe::App for Studio {
         if !self.auto_check_sent && self.started_at.elapsed() >= Duration::from_secs(3) {
             self.auto_check_sent = true;
             let auto_update = self.snapshot.config.auto_update;
-            if auto_update {
+            if auto_update && !is_packaged() {
                 self.trigger_update_check(false, true);
             }
         }

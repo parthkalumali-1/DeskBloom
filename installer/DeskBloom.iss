@@ -1,5 +1,5 @@
 #define AppName "DeskBloom"
-#define AppVersion "0.1.21"
+#define AppVersion "0.1.22"
 #define AppPublisher "Parth Kalumali"
 
 [Setup]
@@ -22,7 +22,7 @@ SetupIconFile=..\assets\brand\deskbloom_app.ico
 UninstallDisplayIcon={app}\deskbloom-studio.exe
 WizardStyle=modern
 MinVersion=10.0.17763
-Compression=lzma2
+Compression=lzma2/ultra64
 SolidCompression=yes
 CloseApplications=yes
 CloseApplicationsFilter=*.exe
@@ -40,7 +40,6 @@ Name: "startup"; Description: "Start DeskBloom automatically with Windows"; Flag
 [Files]
 Source: "..\dist\DeskBloom-Release\deskbloom-daemon.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\dist\DeskBloom-Release\deskbloom-studio.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\dist\DeskBloom-Release\wallpapers\*.mp4"; DestDir: "{app}\wallpapers"; Flags: ignoreversion
 #ifdef IncludeDxc
 Source: "..\dist\DeskBloom-Release\tools\dxc\dxc.exe"; DestDir: "{app}\tools\dxc"; Flags: ignoreversion
 Source: "..\dist\DeskBloom-Release\tools\dxc\dxcompiler.dll"; DestDir: "{app}\tools\dxc"; Flags: ignoreversion
@@ -52,18 +51,29 @@ Source: "..\dist\DeskBloom-Release\tools\dxc\ThirdPartyNotices.txt"; DestDir: "{
 #endif
 Source: "..\dist\DeskBloom-Release\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\dist\DeskBloom-Release\THIRD-PARTY-NOTICES.txt"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\dist\DeskBloom-Release\shaders\examples\tidal_memory.hlsl"; DestDir: "{app}\shaders\examples"; Flags: ignoreversion
-Source: "..\dist\DeskBloom-Release\shaders\examples\orbit_garden.hlsl"; DestDir: "{app}\shaders\examples"; Flags: ignoreversion
-Source: "..\dist\DeskBloom-Release\shaders\examples\velvet_aurora.hlsl"; DestDir: "{app}\shaders\examples"; Flags: ignoreversion
-Source: "..\dist\DeskBloom-Release\shaders\examples\*.spv"; DestDir: "{app}\shaders\examples"; Flags: ignoreversion skipifsourcedoesntexist
 
 [InstallDelete]
+; Files shipped by earlier releases. Name each one so a file the user added is kept.
+Type: files; Name: "{app}\wallpapers\dark-crusader-lords-of-the-fallen-ii.1920x1080.mp4"
+Type: files; Name: "{app}\wallpapers\gta-6-vice-city-sunset.3840x2160.mp4"
+Type: files; Name: "{app}\wallpapers\saber-and-subaru-brz.3840x2160.mp4"
+Type: files; Name: "{app}\wallpapers\saber-summer-drive.3840x2160.mp4"
+Type: files; Name: "{app}\wallpapers\subaru-awa-garage.3840x2160.mp4"
+Type: dirifempty; Name: "{app}\wallpapers"
+Type: files; Name: "{app}\shaders\examples\tidal_memory.hlsl"
+Type: files; Name: "{app}\shaders\examples\tidal_memory.spv"
+Type: files; Name: "{app}\shaders\examples\orbit_garden.hlsl"
+Type: files; Name: "{app}\shaders\examples\orbit_garden.spv"
+Type: files; Name: "{app}\shaders\examples\velvet_aurora.hlsl"
+Type: files; Name: "{app}\shaders\examples\velvet_aurora.spv"
 Type: files; Name: "{app}\shaders\examples\anime_multiverse.hlsl"
 Type: files; Name: "{app}\shaders\examples\anime_multiverse.spv"
 Type: files; Name: "{app}\shaders\examples\nebula_drift.hlsl"
 Type: files; Name: "{app}\shaders\examples\nebula_drift.spv"
 Type: files; Name: "{app}\shaders\examples\synthwave_grid.hlsl"
 Type: files; Name: "{app}\shaders\examples\synthwave_grid.spv"
+Type: dirifempty; Name: "{app}\shaders\examples"
+Type: dirifempty; Name: "{app}\shaders"
 
 [Icons]
 Name: "{autoprograms}\DeskBloom"; Filename: "{app}\deskbloom-studio.exe"; WorkingDir: "{app}"

@@ -8,7 +8,6 @@ param(
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
 
-$maxSetupBytes = 167772160 # 160 MiB, includes the five bundled video presets.
 $dxcZipUrl = "https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.10.2611/dxc_2026_11_26.zip"
 $dxcZipSha256 = "C3A3A2AE487B80907671EB2B141749A875FE316F50DE228D1BF20EB96374F113"
 $dxcNoticesBase = "https://raw.githubusercontent.com/microsoft/DirectXShaderCompiler/v1.10.2611"
@@ -151,23 +150,6 @@ foreach ($name in @("LICENSE", "THIRD-PARTY-NOTICES.txt")) {
     $baseFiles[$name] = (Resolve-Path -LiteralPath (Join-Path $root $name)).Path
 }
 
-$exampleShaders = @("tidal_memory", "orbit_garden", "velvet_aurora")
-foreach ($name in $exampleShaders) {
-    $baseFiles["shaders\examples\$name.hlsl"] = (Resolve-Path -LiteralPath (Join-Path $root "assets\shaders\$name.hlsl")).Path
-}
-
-$wallpaperSource = Join-Path $root "assets\wallpapers"
-$wallpaperFiles = @(Get-ChildItem -LiteralPath $wallpaperSource -File -Filter "*.mp4")
-if ($wallpaperFiles.Count -ne 5) {
-    throw "Expected exactly five bundled video wallpapers in $wallpaperSource; found $($wallpaperFiles.Count)."
-}
-$stagedWallpapers = Join-Path $stage "wallpapers"
-New-Item -ItemType Directory -Force -Path $stagedWallpapers | Out-Null
-Get-ChildItem -LiteralPath $stagedWallpapers -File -Filter "*.mp4" -ErrorAction SilentlyContinue | Remove-Item -Force
-foreach ($wallpaper in $wallpaperFiles) {
-    Copy-Item -LiteralPath $wallpaper.FullName -Destination $stagedWallpapers -Force
-}
-
 # Keep local source paths out of Rust panic messages in shipped executables,
 # and preserve static CRT linking (CARGO_ENCODED_RUSTFLAGS overrides .cargo/config.toml).
 $originalFlags = $env:CARGO_ENCODED_RUSTFLAGS
@@ -203,9 +185,14 @@ foreach ($name in $allCandidateFiles.Keys) {
     }
 }
 
-$stagedExamples = Join-Path $stage "shaders\examples"
-New-Item -ItemType Directory -Force -Path $stagedExamples | Out-Null
-Get-ChildItem -LiteralPath $stagedExamples -File -Force | Remove-Item -Force
+# Earlier versions staged these; the shaders are now compiled into the executables.
+foreach ($stale in @("wallpapers", "shaders")) {
+    $path = Join-Path $stage $stale
+    if (Test-Path -LiteralPath $path) {
+        Remove-Item -LiteralPath $path -Recurse -Force
+    }
+}
+New-Item -ItemType Directory -Force -Path $stage | Out-Null
 foreach ($name in $baseFiles.Keys) {
     $dest = Join-Path $stage $name
     if ($baseFiles[$name] -ne $dest) {
@@ -213,20 +200,16 @@ foreach ($name in $baseFiles.Keys) {
     }
 }
 
-# Precompile the shipped HLSL examples to SPIR-V so Vulkan/GL work even without bundling DXC.
-foreach ($name in $exampleShaders) {
-    $hlslPath = Join-Path $stage "shaders\examples\$name.hlsl"
-    $spvPath = Join-Path $stage "shaders\examples\$name.spv"
-    & $dxcExe -spirv -fvk-use-dx-layout -T ps_6_0 -E fs_main -Fo $spvPath $hlslPath
-    if ($LASTEXITCODE -ne 0) {
-        throw "Shader SPIR-V precompilation failed for $name.hlsl (exit code $LASTEXITCODE)"
-    }
-}
-
 $stageDxcDir = Join-Path $stage "tools\dxc"
-$builtWithoutDxc = $false
 
-if (-not $SkipDxcBundle) {
+# DXC is a feature (custom HLSL import), so it is left out only on request and
+# never silently to meet the size limit.
+$innoArguments = @()
+if ($SkipDxcBundle) {
+    if (Test-Path -LiteralPath $stageDxcDir) {
+        Remove-Item -LiteralPath $stageDxcDir -Recurse -Force
+    }
+} else {
     New-Item -ItemType Directory -Force -Path $stageDxcDir | Out-Null
     foreach ($name in $dxcFiles.Keys) {
         $dest = Join-Path $stage $name
@@ -234,36 +217,14 @@ if (-not $SkipDxcBundle) {
             Copy-Item -LiteralPath $dxcFiles[$name] -Destination $dest -Force
         }
     }
-
-    & $InnoCompiler "/DIncludeDxc" $script
-    if ($LASTEXITCODE -ne 0) {
-        throw "Inno Setup compiler failed with exit code $LASTEXITCODE"
-    }
-
-    $sizeWithDxc = (Get-Item -LiteralPath $setupExe).Length
-    Write-Host ("DeskBloom-Setup.exe (with DXC bundled): {0:N0} bytes ({1:N2} MiB)" -f $sizeWithDxc, ($sizeWithDxc / 1MB))
-    if ($sizeWithDxc -gt $maxSetupBytes) {
-        Write-Warning ("Setup with DXC exceeds the release-size limit ({0} > {1} bytes). Rebuilding without bundling dxc.exe/dxcompiler.dll (using precompiled .spv + d3dcompiler_47 fallback)..." -f $sizeWithDxc, $maxSetupBytes)
-        $builtWithoutDxc = $true
-    }
-} else {
-    $builtWithoutDxc = $true
+    $innoArguments += "/DIncludeDxc"
+}
+& $InnoCompiler @innoArguments $script
+if ($LASTEXITCODE -ne 0) {
+    throw "Inno Setup compiler failed with exit code $LASTEXITCODE"
 }
 
-if ($builtWithoutDxc) {
-    if (Test-Path -LiteralPath $stageDxcDir) {
-        Remove-Item -LiteralPath $stageDxcDir -Recurse -Force
-    }
-    & $InnoCompiler $script
-    if ($LASTEXITCODE -ne 0) {
-        throw "Inno Setup compiler failed with exit code $LASTEXITCODE"
-    }
-}
+& (Join-Path $PSScriptRoot "size-report.ps1") -Stage $stage -Package $setupExe
 
 $finalSetup = Get-Item -LiteralPath $setupExe
-Write-Host ("Final DeskBloom-Setup.exe: {0:N0} bytes ({1:N2} MiB)" -f $finalSetup.Length, ($finalSetup.Length / 1MB))
-if ($finalSetup.Length -gt $maxSetupBytes) {
-    throw ("DeskBloom-Setup.exe exceeds the release-size limit: {0} bytes > {1} bytes" -f $finalSetup.Length, $maxSetupBytes)
-}
-
 $finalSetup | Select-Object FullName, Length, LastWriteTime

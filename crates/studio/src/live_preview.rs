@@ -10,6 +10,7 @@ use std::{
 
 use deskbloom_shared::{
     Kind, Scaling, Snapshot, Wallpaper,
+    builtins::Builtin,
     shaders::{
         MAX_SHADER_BYTES, VERTEX, VERTEX_HLSL, compile_hlsl, find_precompiled_spirv, read_hlsl,
         uniforms, validate_wgsl_source,
@@ -36,7 +37,15 @@ struct CacheKey {
 }
 
 impl CacheKey {
-    fn from_path(path: &PathBuf) -> Option<Self> {
+    fn from_item(item: &Wallpaper) -> Option<Self> {
+        if item.kind.builtin() {
+            return Some(Self {
+                path: PathBuf::new(),
+                len: 0,
+                modified_nanos: 0,
+            });
+        }
+        let path = item.path.as_ref()?;
         let meta = fs::metadata(path).ok()?;
         let modified_nanos = meta
             .modified()
@@ -158,11 +167,8 @@ impl Preview {
                 return false;
             }
             self.started = true;
-            let Some(path) = item.path.clone() else {
-                return false;
-            };
             if !item.kind.video()
-                && let Some(key) = CacheKey::from_path(&path)
+                && let Some(key) = CacheKey::from_item(item)
                 && let Some((cached_key, cached_pipe, last_used)) =
                     self.pipeline_cache.get_mut(&item.id)
                 && *cached_key == key
@@ -172,6 +178,9 @@ impl Preview {
             } else {
                 let ctx = ui.ctx().clone();
                 if item.kind.video() {
+                    let Some(path) = item.path.clone() else {
+                        return false;
+                    };
                     let (video, worker) = VideoPreview::new(
                         path,
                         [item.width, item.height],
@@ -182,16 +191,14 @@ impl Preview {
                     self.worker = Some(worker);
                 } else {
                     let gpu = self.gpu.clone();
-                    let kind = item.kind;
-                    let id = item.id.clone();
+                    let item = item.clone();
                     let (tx, rx) = mpsc::channel();
                     self.shader_result = Some(rx);
                     self.worker = Some(thread::spawn(move || {
-                        let compiled =
-                            compile_preview_pipeline(&gpu, &path, kind).and_then(|pipeline| {
-                                Some((CacheKey::from_path(&path)?, Arc::new(pipeline)))
-                            });
-                        let _ = tx.send((id, compiled));
+                        let compiled = compile_preview_pipeline(&gpu, &item).and_then(|pipeline| {
+                            Some((CacheKey::from_item(&item)?, Arc::new(pipeline)))
+                        });
+                        let _ = tx.send((item.id, compiled));
                         ctx.request_repaint();
                     }));
                 }
@@ -270,13 +277,17 @@ enum PreviewCode {
     Hlsl(String),
 }
 
-fn compile_preview_pipeline(gpu: &RenderState, path: &PathBuf, kind: Kind) -> Option<Pipeline> {
-    let path = validate_local_file(path, Some(MAX_SHADER_BYTES)).ok()?;
+fn compile_preview_pipeline(gpu: &RenderState, item: &Wallpaper) -> Option<Pipeline> {
+    if item.kind.builtin() {
+        let words = Builtin::find(&item.id)?.spirv()?;
+        return Pipeline::new(gpu, &PreviewCode::SpirV(words));
+    }
+    let path = validate_local_file(item.path.as_deref()?, Some(MAX_SHADER_BYTES)).ok()?;
     let allow_passthrough = gpu
         .device
         .features()
         .contains(Features::PASSTHROUGH_SHADERS);
-    let code = if kind == Kind::Wgsl {
+    let code = if item.kind == Kind::Wgsl {
         let source = fs::read_to_string(&path).ok()?;
         validate_wgsl_source(&source).ok()?;
         PreviewCode::Wgsl(source)

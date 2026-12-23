@@ -11,6 +11,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use deskbloom_shared::{
     Config, Kind, Scaling, Wallpaper,
+    builtins::Builtin,
     shaders::{
         MAX_SHADER_BYTES, VERTEX, VERTEX_HLSL, compile_hlsl, find_precompiled_spirv, read_hlsl,
         uniforms, validate_wgsl_source,
@@ -45,6 +46,12 @@ enum Code {
 
 impl Code {
     fn read(item: &Wallpaper, allow_passthrough: bool) -> Result<Self> {
+        if item.kind.builtin() {
+            return Builtin::find(&item.id)
+                .and_then(Builtin::spirv)
+                .map(Self::SpirV)
+                .context("This built-in shader is not part of this DeskBloom version");
+        }
         let path = item
             .path
             .as_deref()

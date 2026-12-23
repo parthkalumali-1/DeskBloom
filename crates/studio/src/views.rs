@@ -907,8 +907,9 @@ impl Studio {
         } else {
             Some(("Connecting to the wallpaper daemon…", false))
         };
-        let dismissible = self.notice.as_ref().is_some_and(|(_, error, time)| {
-            time.elapsed() < Duration::from_secs(if *error { 14 } else { 4 })
+        let dismissible = self.notice.as_ref().is_some_and(|(message, error, time)| {
+            let long = *error || message.len() > 60;
+            time.elapsed() < Duration::from_secs(if long { 14 } else { 4 })
         });
         let current = self
             .notice

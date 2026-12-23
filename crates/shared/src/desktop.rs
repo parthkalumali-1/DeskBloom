@@ -9,6 +9,7 @@ use std::{
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use windows::{
+    ApplicationModel::{Package, StartupTask, StartupTaskState},
     Win32::{
         Foundation::{CloseHandle, HANDLE, HLOCAL, LPARAM, LocalFree, RECT, WIN32_ERROR},
         Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW},
@@ -29,7 +30,7 @@ use windows::{
             GetDpiForMonitor, MDT_EFFECTIVE_DPI, SetProcessDpiAwarenessContext,
         },
     },
-    core::{BOOL, PCWSTR, PWSTR, w},
+    core::{BOOL, HSTRING, PCWSTR, PWSTR, w},
 };
 
 const RUN_KEY: windows::core::PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
@@ -287,11 +288,64 @@ fn register_scheduled_task(validated_exe: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+const PACKAGED_STARTUP_TASK_ID: &str = "DeskBloomDaemon";
+
+pub fn is_packaged() -> bool {
+    Package::Current().is_ok()
+}
+
+fn packaged_startup_task() -> anyhow::Result<Option<StartupTask>> {
+    // Package::Current succeeds only when this process has MSIX package identity.
+    if !is_packaged() {
+        return Ok(None);
+    }
+
+    let task_id = HSTRING::from(PACKAGED_STARTUP_TASK_ID);
+    let task = StartupTask::GetAsync(&task_id)
+        .context("Locate the DeskBloom packaged startup task")?
+        .get()
+        .context("Read the DeskBloom packaged startup task")?;
+    Ok(Some(task))
+}
+
 pub fn startup_enabled() -> bool {
-    task_exists() || has_run_startup_value(APP_NAME)
+    match packaged_startup_task() {
+        Ok(Some(task)) => task
+            .State()
+            .is_ok_and(|state| state == StartupTaskState::Enabled),
+        Ok(None) => task_exists() || has_run_startup_value(APP_NAME),
+        // Do not fall back to scheduled tasks/registry when package identity is present
+        // but the manifest task cannot be read.
+        Err(_) => false,
+    }
 }
 
 pub fn set_startup(exe: Option<&Path>) -> anyhow::Result<()> {
+    if let Some(task) = packaged_startup_task()? {
+        match exe {
+            Some(_) => {
+                let current_state = task.State().context("Read DeskBloom startup state")?;
+                anyhow::ensure!(
+                    current_state != StartupTaskState::DisabledByUser,
+                    "Windows has disabled DeskBloom at startup. Re-enable it in Settings > Apps > Startup."
+                );
+                let state = task
+                    .RequestEnableAsync()
+                    .context("Request DeskBloom startup enablement")?
+                    .get()
+                    .context("Enable DeskBloom startup task")?;
+                anyhow::ensure!(
+                    state == StartupTaskState::Enabled,
+                    "Windows did not enable DeskBloom at startup (state: {state:?}). Check Settings > Apps > Startup."
+                );
+            }
+            None => {
+                task.Disable().context("Disable DeskBloom startup task")?;
+            }
+        }
+        return Ok(());
+    }
+
     if let Some(exe) = exe {
         let validated_exe =
             crate::validate_local_file(exe, None).context("Invalid startup executable path")?;

@@ -793,7 +793,7 @@ checksum = "be1e0bca6c3637f992fc1cc7cbc52a78c1ef6db076dbf1059c4323d6a2048376"
 
 [[package]]
 name = "deskbloom-daemon"
-version = "0.1.21"
+version = "0.1.22"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -815,7 +815,7 @@ dependencies = [
 
 [[package]]
 name = "deskbloom-shared"
-version = "0.1.21"
+version = "0.1.22"
 dependencies = [
  "anyhow",
  "ico",
@@ -825,11 +825,12 @@ dependencies = [
  "serde_json",
  "tempfile",
  "windows 0.61.3",
+ "windows-future 0.2.1",
 ]
 
 [[package]]
 name = "deskbloom-studio"
-version = "0.1.21"
+version = "0.1.22"
 dependencies = [
  "anyhow",
  "bytemuck",
