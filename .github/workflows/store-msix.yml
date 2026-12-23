@@ -24,9 +24,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: Four-part MSIX version (for example 0.1.22.0)
+        description: Four-part MSIX version (for example 0.1.23.0)
         required: true
-        default: '0.1.22.0'
+        default: '0.1.23.0'
         type: string
 
 permissions:
@@ -69,7 +69,7 @@ jobs:
       - name: Build Store MSIX
         shell: pwsh
         env:
-          MSIX_VERSION: ${{ inputs.version || '0.1.22.0' }}
+          MSIX_VERSION: ${{ inputs.version || '0.1.23.0' }}
         run: |
           ./packaging/msix/build-msix.ps1 -Version $env:MSIX_VERSION
 

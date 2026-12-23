@@ -10,7 +10,7 @@ use std::{
 
 use deskbloom_shared::{
     Kind, Scaling, Snapshot, Wallpaper,
-    builtins::{Builtin, BuiltinCode},
+    builtins::Builtin,
     reactive::{AudioFrame, PointerSample, REACTIVE_BYTES, REACTIVE_FLOATS, Reactive, fold_clock},
     shaders::{
         MAX_SHADER_BYTES, VERTEX, VERTEX_HLSL, compile_hlsl, find_precompiled_spirv, read_hlsl,
@@ -320,10 +320,7 @@ enum PreviewCode {
 
 fn compile_preview_pipeline(gpu: &RenderState, item: &Wallpaper) -> Option<Pipeline> {
     if item.kind.builtin() {
-        let code = match Builtin::find(&item.id)?.code()? {
-            BuiltinCode::Spirv(words) => PreviewCode::SpirV(words),
-            BuiltinCode::Wgsl(source) => PreviewCode::Wgsl(source.into()),
-        };
+        let code = PreviewCode::Wgsl(Builtin::find(&item.id)?.code().into());
         return Pipeline::new(gpu, &code, item.inputs().reactive);
     }
     let path = validate_local_file(item.path.as_deref()?, Some(MAX_SHADER_BYTES)).ok()?;

@@ -15,7 +15,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use deskbloom_shared::{
     Config, Kind, Scaling, Wallpaper, append_log,
-    builtins::{Builtin, BuiltinCode},
+    builtins::Builtin,
     reactive::{
         Effects, PointerSample, Quality, REACTIVE_BYTES, REACTIVE_FLOATS, Reactive,
         display_position, fold_clock,
@@ -56,11 +56,7 @@ impl Code {
     fn read(item: &Wallpaper, allow_passthrough: bool) -> Result<Self> {
         if item.kind.builtin() {
             return Builtin::find(&item.id)
-                .and_then(Builtin::code)
-                .map(|code| match code {
-                    BuiltinCode::Spirv(words) => Self::SpirV(words),
-                    BuiltinCode::Wgsl(source) => Self::Wgsl(source.into()),
-                })
+                .map(|builtin| Self::Wgsl(builtin.code().into()))
                 .context("This built-in shader is not part of this DeskBloom version");
         }
         let path = item

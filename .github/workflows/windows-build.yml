@@ -86,23 +86,30 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           NOTES: |-
-            ## DeskBloom ${{ github.ref_name }}
+            DeskBloom 0.1.23
 
-            DeskBloom is a Rust live wallpaper studio for Windows 10 (1809+) and Windows 11 x64. This release is published from the main DeskBloom repository, which now hosts both source and installer updates.
+            What’s New
 
-            ### Install
-            Download `DeskBloom-Setup.exe` and run it to install for the current Windows user; administrator access is not required. Choose one of the included DeskBloom shaders or import a video or shader in Studio.
+            * Added seven original interactive wallpapers: Quiet Valley, Resonance, Emberfield, Polar Veil, Neon Current, Block Grid, and Glass Circle. All react to your mouse; Resonance, Emberfield, Polar Veil, and Neon Current can also move with the audio your PC is playing.
+            * Added Effects controls for each interactive wallpaper, and one switch in Settings to turn all reactions off. Audio reactions are off until you turn them on and never use the microphone.
+            * Reduced memory use in the wallpaper engine and in the DeskBloom window.
+            * Made adding videos gentler: converting a video now runs at low priority with a processor limit.
+            * Made the installer much smaller. The five bundled videos and three older shaders are no longer included; updating removes them and shows a new wallpaper instead. Your own wallpapers are not affected.
+            * A missing or damaged wallpaper no longer stops playback on your other displays.
+            * Removed the website link from the library page.
 
-            Verify the download with `Get-FileHash .\DeskBloom-Setup.exe -Algorithm SHA256` and compare the result with the `DeskBloom-Setup.exe` entry in `SHA256SUMS.txt`.
+            Installation
 
-            ### What's New
-            - Much smaller installer. The five bundled video wallpapers are no longer included, and updating removes them; displays that used one switch to a built-in shader. Your own wallpapers are not affected.
-            - Seven new interactive wallpapers: Quiet Valley, Resonance, Emberfield, Polar Veil, Neon Current, Block Grid, and Pulse Orb. They react to your mouse, and all except Quiet Valley and Block Grid can move with the audio your PC is playing. Audio reactions are off until you turn them on and never use the microphone.
-            - New Effects controls in Studio for each interactive wallpaper, and one switch in Settings to turn all reactions off.
-            - The three original DeskBloom shaders are now built into the app.
-            - A missing or damaged wallpaper no longer stops playback on your other displays, and Next skips it.
+            Download DeskBloom-Setup.exe and run it to install DeskBloom for your current Windows user.
 
-            Requires Windows 10 (1809+) or Windows 11 x64. The installer is not code-signed; Windows may show a SmartScreen prompt.
+            Requirements
+
+            * Windows 10 (version 1809+) or Windows 11
+            * 64-bit Windows
+
+            Security
+
+            The installer is unsigned. Windows SmartScreen may display a warning. Verify the installer using SHA256SUMS.txt.
         run: |
           printf '%s\n' "$NOTES" > release-notes.md
           gh release view "${{ github.ref_name }}" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
