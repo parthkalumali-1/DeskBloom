@@ -286,6 +286,10 @@ fn build_native_options(transparent: bool, backends: wgpu::Backends) -> eframe::
         let base_descriptor = create_new.device_descriptor.clone();
         create_new.device_descriptor = Arc::new(move |adapter| {
             let mut desc = base_descriptor(adapter);
+            // The default reserves blocks of up to 256 MB, far more than this window uses.
+            desc.memory_hints = wgpu::MemoryHints::Manual {
+                suballocated_device_memory_block_size: 4 * 1024 * 1024..16 * 1024 * 1024,
+            };
             if adapter
                 .features()
                 .contains(wgpu::Features::PASSTHROUGH_SHADERS)
