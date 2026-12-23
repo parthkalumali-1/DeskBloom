@@ -1386,6 +1386,8 @@ mod tests {
                     "deskbloom-emberfield",
                     "deskbloom-polar-veil",
                     "deskbloom-neon-current",
+                    "deskbloom-block-grid",
+                    "deskbloom-pulse-orb",
                     "deskbloom-orbit-garden",
                     "own-copy",
                     "own-file"
