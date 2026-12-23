@@ -54,6 +54,8 @@ const HOLD_POLL_INTERVAL: Duration = Duration::from_millis(250);
 pub struct Governor {
     /// Multiplier applied to the configured FPS; 1.0 is the full rate.
     scale: f32,
+    /// Render size and detail for built-in shaders on automatic quality.
+    detail: f32,
     #[allow(clippy::option_option)]
     last_adjust: Option<Instant>,
     last_hold_check: Option<Instant>,
@@ -73,6 +75,7 @@ impl Governor {
     pub fn new() -> Self {
         Self {
             scale: 1.0,
+            detail: 1.0,
             last_adjust: Some(Instant::now()),
             last_hold_check: None,
             fullscreen: false,
@@ -85,9 +88,20 @@ impl Governor {
         self.scale
     }
 
+    pub fn detail(&self) -> f32 {
+        self.detail
+    }
+
     /// Watch GPU load and present cost; step the frame rate down under
-    /// pressure and back up when the machine is idle.
-    pub fn feed(&mut self, gpu_busy: Option<f64>, frame_cost: Duration, frame_period: Duration) {
+    /// pressure and back up when the machine is idle. While a wallpaper that
+    /// can lower its own detail is showing, do that first and sooner.
+    pub fn feed(
+        &mut self,
+        gpu_busy: Option<f64>,
+        frame_cost: Duration,
+        frame_period: Duration,
+        adjustable: bool,
+    ) {
         let Some(last) = self.last_adjust else {
             self.last_adjust = Some(Instant::now());
             return;
@@ -99,11 +113,32 @@ impl Governor {
         // 45% for a background wallpaper is excessive.
         let stressed = gpu_busy.is_some_and(|gpu| gpu > 45.0) || frame_cost > frame_period * 2;
         let idle = gpu_busy.is_none_or(|gpu| gpu < 20.0) && frame_cost < frame_period;
-        if stressed && self.scale > FLOOR {
+        // A power-saving GPU looks busy at a low clock, so the first step down
+        // comes early and the visible second one only under real load.
+        let (limit, room) = if self.detail > 0.75 {
+            (18.0, 0.0)
+        } else if self.detail > 0.5 {
+            (30.0, 7.0)
+        } else {
+            (100.0, 13.0)
+        };
+        let busy = stressed || gpu_busy.is_some_and(|gpu| gpu > limit);
+        if adjustable && busy && self.detail > 0.5 {
+            self.detail -= 0.25;
+            self.last_adjust = Some(Instant::now());
+        } else if stressed && self.scale > FLOOR {
             self.scale = (self.scale / 2.0).max(FLOOR);
             self.last_adjust = Some(Instant::now());
         } else if idle && self.scale < 1.0 && last.elapsed() >= Duration::from_secs(5) {
             self.scale = (self.scale * 2.0).min(1.0);
+            self.last_adjust = Some(Instant::now());
+        } else if self.detail < 1.0
+            && gpu_busy.is_none_or(|gpu| gpu < room)
+            && frame_cost < frame_period
+            && last.elapsed() >= Duration::from_secs(20)
+        {
+            // Far enough below the limit that the next step cannot cross it.
+            self.detail += 0.25;
             self.last_adjust = Some(Instant::now());
         }
     }
@@ -179,7 +214,7 @@ pub(crate) fn is_hwnd_occluded(wallpaper_hwnd: HWND) -> bool {
         unsafe extern "system" fn check_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
             // SAFETY: `lparam` points to stack-owned `Search` for the duration of `EnumWindows`.
             let search = unsafe { &mut *(lparam.0 as *mut Search) };
-            if hwnd == search.wallpaper_hwnd || is_deskbloom_window(hwnd) {
+            if hwnd == search.wallpaper_hwnd {
                 return BOOL(1);
             }
             if is_desktop_shell_window(hwnd) {
@@ -213,7 +248,8 @@ pub(crate) fn is_hwnd_occluded(wallpaper_hwnd: HWND) -> bool {
                     && win_rect.top <= search.target.top
                     && win_rect.right >= search.target.right
                     && win_rect.bottom >= search.target.bottom;
-                if covers_target && IsZoomed(hwnd).as_bool() {
+                // Asking which program owns a window is slow, so do it last.
+                if covers_target && IsZoomed(hwnd).as_bool() && !is_deskbloom_window(hwnd) {
                     search.occluded = true;
                     return BOOL(0);
                 }
@@ -229,7 +265,7 @@ pub(crate) fn is_hwnd_occluded(wallpaper_hwnd: HWND) -> bool {
     }
 }
 
-fn is_desktop_shell_window(hwnd: HWND) -> bool {
+pub(crate) fn is_desktop_shell_window(hwnd: HWND) -> bool {
     let mut buf = [0u16; 64];
     // SAFETY: `buf` is a writable stack buffer of length 64.
     let len = unsafe { GetClassNameW(hwnd, &mut buf) } as usize;
@@ -419,5 +455,32 @@ fn battery_saver_on() -> bool {
         // Only hold when Windows Battery/Energy Saver is actually active (SystemStatusFlag bit 0),
         // not merely whenever a laptop is unplugged from AC power.
         status.BatteryFlag != 255 && (status.SystemStatusFlag & 1) != 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Detail after half a minute of a load that follows the pixel count.
+    fn settle(governor: &mut Governor, full_load: f64) -> f32 {
+        for _ in 0..4 {
+            governor.last_adjust = Instant::now().checked_sub(Duration::from_secs(21));
+            let load = full_load * f64::from(governor.detail).powi(2);
+            let frame = Duration::from_millis(16);
+            governor.feed(Some(load), frame / 4, frame, true);
+        }
+        governor.detail
+    }
+
+    #[test]
+    fn detail_follows_the_load_and_comes_back() {
+        let mut governor = Governor::new();
+        assert_eq!(settle(&mut governor, 10.0), 1.0);
+        assert_eq!(settle(&mut governor, 38.0), 0.75);
+        assert_eq!(settle(&mut governor, 38.0), 0.75);
+        assert_eq!(settle(&mut governor, 80.0), 0.5);
+        assert_eq!(settle(&mut governor, 38.0), 0.75);
+        assert_eq!(settle(&mut governor, 10.0), 1.0);
     }
 }

@@ -3,45 +3,58 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    thread::{self, JoinHandle},
+    thread,
     time::{Duration, Instant},
 };
 
 use anyhow::Result;
-use rustfft::{FftPlanner, num_complex::Complex32};
-use wasapi::{DeviceEnumerator, Direction, SampleType, StreamMode, WasapiError, WaveFormat};
+use deskbloom_shared::reactive::AudioFrame;
+use wasapi::{
+    DeviceEnumerator, DeviceEventCallbacks, Direction, Role, SampleType, StreamMode, WasapiError,
+    WaveFormat,
+};
 
-type Levels = (Arc<Mutex<[f32; 4]>>, Arc<Mutex<Option<String>>>);
+use crate::spectrum::{Analysis, Analyzer};
 
-pub struct Audio {
-    stop: Arc<AtomicBool>,
-    levels: Levels,
-    thread: Option<JoinHandle<()>>,
+#[derive(Default)]
+struct Shared {
+    stop: AtomicBool,
+    analysis: Mutex<Analysis>,
+    error: Mutex<Option<String>>,
 }
+
+/// Why a capture ended without an error.
+enum End {
+    Stopped,
+    DeviceChanged,
+}
+
+/// Loopback capture of what the speakers play. It never opens a microphone.
+pub struct Audio(Arc<Shared>);
 
 impl Audio {
     pub fn start() -> Self {
-        let stop = Arc::new(AtomicBool::new(false));
-        let levels = Levels::default();
-        let state = (stop.clone(), levels.clone());
-        let thread = thread::spawn(move || {
+        let shared = Arc::new(Shared::default());
+        let state = shared.clone();
+        thread::spawn(move || {
             // Loopback capture ends when the default device changes or the
             // audio stack resets; keep reconnecting so audio-reactive
             // wallpapers recover without a daemon restart.
             let mut backoff = Duration::from_millis(500);
-            while !state.0.load(Ordering::Acquire) {
+            while !state.stop.load(Ordering::Acquire) {
                 let attempt = Instant::now();
-                match capture(&state.0, &state.1) {
-                    Ok(()) => break,
+                match capture(&state) {
+                    Ok(End::Stopped) => break,
+                    Ok(End::DeviceChanged) => backoff = Duration::from_millis(500),
                     Err(error) => {
-                        if state.0.load(Ordering::Acquire) {
+                        if state.stop.load(Ordering::Acquire) {
                             break;
                         }
-                        if let Ok(mut value) = state.1.0.lock() {
-                            *value = [0.0; 4];
+                        if let Ok(mut value) = state.analysis.lock() {
+                            *value = Analysis::default();
                         }
                         let msg = format!("{error:#}");
-                        if let Ok(mut slot) = state.1.1.lock() {
+                        if let Ok(mut slot) = state.error.lock() {
                             // Do not spam a visible error banner if a laptop simply has no audio device attached.
                             *slot = if msg.contains("0x80070490")
                                 || msg.contains("Element not found")
@@ -55,7 +68,7 @@ impl Audio {
                         // never waits longer than 100 ms.
                         let remaining = backoff.saturating_sub(attempt.elapsed());
                         let mut waited = Duration::ZERO;
-                        while waited < remaining && !state.0.load(Ordering::Acquire) {
+                        while waited < remaining && !state.stop.load(Ordering::Acquire) {
                             let step = (remaining - waited).min(Duration::from_millis(100));
                             thread::sleep(step);
                             waited += step;
@@ -69,46 +82,53 @@ impl Audio {
                 }
             }
         });
-        Self {
-            stop,
-            levels,
-            thread: Some(thread),
-        }
+        Self(shared)
     }
 
-    pub fn levels(&self, gain: f32) -> [f32; 4] {
+    /// The latest analysis with the global reactivity gain applied.
+    pub fn analysis(&self, gain: f32) -> Analysis {
         let gain = if gain.is_finite() {
             gain.clamp(0.0, 3.0)
         } else {
             1.0
         };
-        self.levels.0.lock().map_or([0.0; 4], |levels| {
-            levels.map(|level| {
-                let scaled = level * gain;
-                if scaled.is_finite() {
-                    scaled.clamp(0.0, 1.0)
-                } else {
-                    0.0
-                }
-            })
-        })
+        let scale = |level: f32| {
+            let scaled = level * gain;
+            if scaled.is_finite() {
+                scaled.clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        };
+        let latest = self
+            .0
+            .analysis
+            .lock()
+            .map_or_else(|_| Analysis::default(), |analysis| *analysis);
+        Analysis {
+            levels: latest.levels.map(scale),
+            frame: AudioFrame {
+                bands: latest.frame.bands.map(scale),
+                loudness: scale(latest.frame.loudness),
+                beats: latest.frame.beats,
+            },
+        }
     }
 
     pub fn error(&self) -> Option<String> {
-        self.levels.1.lock().ok().and_then(|detail| detail.clone())
+        self.0.error.lock().ok().and_then(|detail| detail.clone())
     }
 }
 
 impl Drop for Audio {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+        // The capture thread notices within 65 ms and ends by itself; waiting
+        // for it here would stall the wallpaper.
+        self.0.stop.store(true, Ordering::Release);
     }
 }
 
-fn capture(stop: &AtomicBool, levels: &Levels) -> Result<()> {
+fn capture(shared: &Shared) -> Result<End> {
     struct Apartment;
     impl Drop for Apartment {
         fn drop(&mut self) {
@@ -121,6 +141,17 @@ fn capture(stop: &AtomicBool, levels: &Levels) -> Result<()> {
     wasapi::initialize_mta().ok()?;
     let _apartment = Apartment;
     let enumerator = DeviceEnumerator::new()?;
+    // A stream on the old device keeps delivering silence after the user picks
+    // another output, so watch for that and reconnect.
+    let changed = Arc::new(AtomicBool::new(false));
+    let flag = changed.clone();
+    let mut callbacks = DeviceEventCallbacks::new();
+    callbacks.set_default_device_callback(move |direction, role, _| {
+        if matches!((direction, role), (Direction::Render, Role::Console)) {
+            flag.store(true, Ordering::Release);
+        }
+    });
+    let _registration = enumerator.register_notification_callback(callbacks).ok();
     let device = enumerator.get_default_device(Direction::Render)?;
     let mut client = device.get_iaudioclient()?;
     let preferred = WaveFormat::new(32, 32, SampleType::Float, 48000, 2, None);
@@ -159,30 +190,28 @@ fn capture(stop: &AtomicBool, levels: &Levels) -> Result<()> {
         client = client2;
         (mix, ch, align, float, bps)
     };
-    let _ = &format;
     let events = client.set_get_eventhandle()?;
     let reader = client.get_audiocaptureclient()?;
     let mut data = vec![0; client.get_buffer_size()? as usize * block_align];
-    let n = 2048;
-    let fft = FftPlanner::new().plan_fft_forward(n);
-    let mut spectrum = vec![Complex32::default(); n];
-    let mut scratch = vec![Complex32::default(); fft.get_inplace_scratch_len()];
-    let window: Vec<_> = (0..n)
-        .map(|i| 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / n as f32).cos())
-        .collect();
-    let mut written = 0;
+    let mut analyzer = Analyzer::new(format.get_samplespersec());
+    let publish = |analysis: Analysis| {
+        if let Ok(mut current) = shared.analysis.lock() {
+            *current = analysis;
+        }
+    };
     client.start_stream()?;
     // The stream is live again; clear any stale failure report.
-    if let Ok(mut slot) = levels.1.lock() {
+    if let Ok(mut slot) = shared.error.lock() {
         *slot = None;
     }
-    while !stop.load(Ordering::Acquire) {
+    while !shared.stop.load(Ordering::Acquire) {
+        if changed.load(Ordering::Acquire) {
+            return Ok(End::DeviceChanged);
+        }
         match events.wait_for_event(65) {
             Ok(()) => {}
             Err(WasapiError::EventTimeout) => {
-                if let Ok(mut value) = levels.0.lock() {
-                    *value = value.map(|x| x * 0.70);
-                }
+                publish(analyzer.silence());
                 continue;
             }
             Err(error) => return Err(error.into()),
@@ -196,42 +225,14 @@ fn capture(stop: &AtomicBool, levels: &Levels) -> Result<()> {
                 } else {
                     decode_mono_sample(frame, channels, is_float, bits)
                 };
-                spectrum[written] = Complex32::new(sample.clamp(-1.0, 1.0) * window[written], 0.0);
-                written += 1;
-                if written != n {
-                    continue;
+                if let Some(analysis) = analyzer.push(sample) {
+                    publish(analysis);
                 }
-                fft.process_with_scratch(&mut spectrum, &mut scratch);
-                let band = |lo: usize, hi: usize| -> f32 {
-                    spectrum[lo..hi]
-                        .iter()
-                        .map(Complex32::norm_sqr)
-                        .sum::<f32>()
-                        .sqrt()
-                        / n as f32
-                };
-                let v = [
-                    band(1, 11) * 12.0,
-                    band(11, 85) * 16.0,
-                    band(85, 511) * 22.0,
-                    band(1, 511) * 8.0,
-                ];
-                if let Ok(mut current) = levels.0.lock() {
-                    *current = std::array::from_fn(|i| {
-                        let mixed = 0.4 * current[i] + 0.6 * v[i];
-                        if mixed.is_finite() {
-                            mixed.clamp(0.0, 1.0)
-                        } else {
-                            0.0
-                        }
-                    });
-                }
-                written = 0;
             }
         }
     }
     client.stop_stream()?;
-    Ok(())
+    Ok(End::Stopped)
 }
 
 fn decode_mono_sample(frame: &[u8], channels: usize, is_float: bool, bits: u16) -> f32 {

@@ -50,21 +50,6 @@ Get-VerifiedDownload "$notices/LICENSE.TXT" (Join-Path $dxc 'LICENSE.TXT') '27a4
 
 Get-VerifiedDownload "$notices/ThirdPartyNotices.txt" (Join-Path $dxc 'ThirdPartyNotices.txt') '19512a5d0a015ef16d167272c164da49a604614a786206212a80ad486ed0be6d'
 
-# The executables embed the committed SPIR-V, so it must match its HLSL source.
-foreach ($name in 'tidal_memory', 'orbit_garden', 'velvet_aurora') {
-    $source = Join-Path $root "assets\shaders\$name.hlsl"
-    $compiled = Join-Path $tools "$name.spv"
-
-    & (Join-Path $dxc 'dxc.exe') -spirv -fvk-use-dx-layout -T ps_6_0 -E fs_main -Fo $compiled $source
-
-    if ($LASTEXITCODE -ne 0) {
-        throw "Shader compile failed: $name"
-    }
-    if ((Get-FileHash -LiteralPath $compiled).Hash -ne (Get-FileHash -LiteralPath (Join-Path $root "assets\shaders\$name.spv")).Hash) {
-        throw "assets\shaders\$name.spv is out of date. Rebuild it from $name.hlsl with the pinned DXC."
-    }
-}
-
 & (Join-Path $PSScriptRoot 'build.ps1') -DxcDirectory $dxc -InnoCompiler (Join-Path $inno 'ISCC.exe')
 
 $dist = Join-Path $root 'dist'

@@ -11,14 +11,18 @@ use std::{
     os::windows::process::CommandExt,
     path::PathBuf,
     process::{Child, Command as Process, Stdio},
-    sync::{Arc, mpsc},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
 
 use deskbloom_shared::{
     Command, Config, Reply, Snapshot, Wallpaper, append_log, config_dir, dpi_awareness,
-    is_packaged, send, updater, validate_thumbnail_path,
+    is_packaged, reactive::Effects, send, updater, validate_thumbnail_path,
 };
 use eframe::egui::{
     self, Align2, Color32, Context, Image, Rect, Stroke, StrokeKind, Ui, Vec2, ViewportCommand,
@@ -122,6 +126,18 @@ fn poll_ready_future<F: std::future::Future>(future: F) -> F::Output {
 }
 
 fn probe_wgpu_backends() -> wgpu::Backends {
+    // Direct3D 12 is preferred anyway, and loading a second driver costs memory.
+    let mut desc =
+        eframe::egui_wgpu::WgpuSetupCreateNew::without_display_handle().instance_descriptor;
+    desc.backends = wgpu::Backends::DX12;
+    let direct3d =
+        poll_ready_future(wgpu::Instance::new(desc).enumerate_adapters(wgpu::Backends::DX12));
+    if direct3d
+        .iter()
+        .any(|adapter| adapter.get_info().device_type != wgpu::DeviceType::Cpu)
+    {
+        return wgpu::Backends::DX12;
+    }
     let mut desc =
         eframe::egui_wgpu::WgpuSetupCreateNew::without_display_handle().instance_descriptor;
     desc.backends = wgpu::Backends::DX12 | wgpu::Backends::VULKAN;
@@ -270,6 +286,12 @@ fn build_native_options(transparent: bool, backends: wgpu::Backends) -> eframe::
         let base_descriptor = create_new.device_descriptor.clone();
         create_new.device_descriptor = Arc::new(move |adapter| {
             let mut desc = base_descriptor(adapter);
+            // The default sets aside room for a million bindings, about 32 MB.
+            desc.required_limits.max_non_sampler_bindings = 4096;
+            // The default reserves blocks of up to 256 MB, far more than this window uses.
+            desc.memory_hints = wgpu::MemoryHints::Manual {
+                suballocated_device_memory_block_size: 4 * 1024 * 1024..16 * 1024 * 1024,
+            };
             if adapter
                 .features()
                 .contains(wgpu::Features::PASSTHROUGH_SHADERS)
@@ -447,6 +469,7 @@ enum Filter {
     All,
     Videos,
     Shaders,
+    Interactive,
     Favorites,
 }
 
@@ -522,6 +545,10 @@ struct Studio {
     gain: f32,
     speed: f32,
     color: [u8; 3],
+    /// Reactive settings being edited, and the wallpaper they belong to.
+    effects: (String, Effects),
+    /// Ask the daemon for live audio levels more often.
+    fast_status: Arc<AtomicBool>,
     transparent: bool,
 }
 
@@ -536,7 +563,9 @@ impl Studio {
         let (requests, input) = mpsc::channel();
         let (output, replies) = mpsc::channel();
         let conn_ctx = ctx.clone();
-        thread::spawn(move || connection(input, output, conn_ctx));
+        let fast_status = Arc::new(AtomicBool::new(false));
+        let conn_fast = fast_status.clone();
+        thread::spawn(move || connection(input, output, conn_ctx, &conn_fast));
         let (update_cmds, update_rx) = mpsc::channel();
         let (update_tx, update_events) = mpsc::channel();
         let update_ctx = ctx.clone();
@@ -551,6 +580,8 @@ impl Studio {
             gain: config.audio_gain,
             speed: config.shader_speed,
             color: config.shader_color,
+            effects: Default::default(),
+            fast_status,
             snapshot: Snapshot {
                 config,
                 ..Default::default()
@@ -700,6 +731,8 @@ impl Studio {
                         self.gain = config.audio_gain;
                         self.speed = config.shader_speed;
                         self.color = config.shader_color;
+                        // Loaded again from the new snapshot when next shown.
+                        self.effects.0.clear();
                     }
                     self.connected = true;
                     self.connection_error = None;
@@ -889,6 +922,8 @@ impl eframe::App for Studio {
             live.clear();
         }
         self.receive(ctx, ctx.input(|i| i.pointer.any_down()));
+        let watching = self.page == Page::Audio && ctx.input(|i| i.focused);
+        self.fast_status.store(watching, Ordering::Relaxed);
         if !self.auto_check_sent && self.started_at.elapsed() >= Duration::from_secs(3) {
             self.auto_check_sent = true;
             let auto_update = self.snapshot.config.auto_update;
@@ -1167,6 +1202,7 @@ fn connection(
     commands: mpsc::Receiver<Command>,
     replies: mpsc::Sender<(bool, anyhow::Result<Reply>)>,
     ctx: Context,
+    fast_status: &AtomicBool,
 ) {
     let mut first = true;
     let mut poll_at = Instant::now();
@@ -1176,7 +1212,12 @@ fn connection(
         {
             Ok(command) => command,
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                poll_at = Instant::now() + Duration::from_secs(2);
+                let interval = if fast_status.load(Ordering::Relaxed) {
+                    120
+                } else {
+                    2000
+                };
+                poll_at = Instant::now() + Duration::from_millis(interval);
                 Command::Status
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
