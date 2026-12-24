@@ -102,5 +102,33 @@ Write-Host 'Playback status on this runner (informational):'
 (Get-Content $statusPath -Raw | ConvertFrom-Json).snapshot.telemetry | ConvertTo-Json | Write-Host
 Get-Content (Join-Path $data 'logs\daemon.log') -Tail 20 -ErrorAction SilentlyContinue | Write-Host
 
+function Wait-Daemon {
+    $deadline = (Get-Date).AddSeconds(20)
+    while (-not (Get-Process 'deskbloom-daemon' -ErrorAction SilentlyContinue)) {
+        if ((Get-Date) -gt $deadline) { return $false }
+        Start-Sleep -Milliseconds 300
+    }
+    $true
+}
+
+# Setup used to abort now and then because the old daemon was still closing.
+foreach ($round in 1..8) {
+    Invoke-Silent $newSetup
+    Assert (Wait-Daemon) "silent update $round over a running daemon"
+    Start-Sleep -Seconds 2
+}
+
+# Make setup fail after it stopped the daemon: keep a program file locked.
+$lock = [IO.File]::Open((Join-Path $app 'deskbloom-studio.exe'), 'Open', 'Read', 'Read')
+try {
+    $process = Start-Process -FilePath $newSetup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/NOCLOSEAPPLICATIONS' -PassThru -WindowStyle Hidden
+    if (-not $process.WaitForExit(180000)) { throw 'The blocked setup timed out' }
+    $process.Refresh()
+    Assert ($process.ExitCode -ne 0) 'setup reports the locked file'
+} finally {
+    $lock.Dispose()
+}
+Assert (Wait-Daemon) 'the daemon runs again after a failed setup'
+
 Invoke-Silent (Join-Path $app 'unins000.exe')
 Write-Host 'Upgrade from 0.1.21 verified.'
