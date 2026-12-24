@@ -2,7 +2,7 @@
 
 DeskBloom is a Windows live wallpaper studio written in Rust. It plays your videos and custom shaders on the desktop, with a separate background engine so wallpaper playback can continue when the Studio window is closed to the system tray.
 
-**Current version:** 0.1.23 · **Platform:** Windows 10 (1809+) and Windows 11, x64
+**Current version:** 0.1.24 · **Platform:** Windows 10 (1809+) and Windows 11, x64
 
 [Download the latest release](https://github.com/parthkalumali-1/DeskBloom/releases/latest) · [Report a bug](https://forms.gle/YtotobozQ67vHZWc7) · [Source](https://github.com/parthkalumali-1/DeskBloom)
 

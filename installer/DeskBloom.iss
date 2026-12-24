@@ -1,5 +1,5 @@
 #define AppName "DeskBloom"
-#define AppVersion "0.1.23"
+#define AppVersion "0.1.24"
 #define AppPublisher "Parth Kalumali"
 
 [Setup]
