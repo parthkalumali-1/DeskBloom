@@ -269,6 +269,12 @@ impl Config {
         &self.current
     }
 
+    /// Whether any connected display shows this wallpaper. With every display
+    /// set on its own, `current` may be showing nowhere.
+    pub fn showing(&self, id: &str, displays: &[Display]) -> bool {
+        displays.iter().any(|d| self.assigned(&d.id) == id)
+    }
+
     /// Whether this wallpaper may respond to the mouse and to system audio now.
     pub fn reactions(&self, item: &Wallpaper) -> (bool, bool) {
         let (inputs, effects) = (item.inputs(), item.effects());
@@ -584,18 +590,8 @@ impl Migration {
                 let _ = fs::remove_file(path);
             }
         }
-        if !self.removed.iter().any(|item| item.kind.video()) {
-            return;
-        }
-        let Ok(entries) =
-            config_dir().and_then(|dir| Ok(fs::read_dir(dir.join("playback-cache"))?))
-        else {
-            return;
-        };
-        for path in entries.flatten().map(|entry| entry.path()) {
-            if path.extension().is_some_and(|ext| ext == "mp4") {
-                let _ = fs::remove_file(path);
-            }
+        if self.removed.iter().any(|item| item.kind.video()) {
+            playback_cache::prune(Duration::ZERO);
         }
     }
 }

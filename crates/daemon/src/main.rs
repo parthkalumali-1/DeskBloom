@@ -28,7 +28,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use deskbloom_shared::{
     ALL_DISPLAYS, Command, Config, Display, Fps, Kind, RESUME_MESSAGE, Reply, Scaling, Snapshot,
-    Wallpaper, append_log, config_dir, displays, dpi_awareness, listen,
+    Wallpaper, append_log, config_dir, displays, dpi_awareness, listen, playback_cache,
     reactive::{Effects, Quality},
     read_message, send, set_startup,
     shaders::MAX_SHADER_BYTES,
@@ -229,6 +229,13 @@ fn run() -> Result<()> {
     let mut daemon = Daemon::new(config, hwnd, proxy_tx);
     daemon.update_hotkey();
     daemon.refresh();
+    // After the first refresh, which marks the copies that are playing now.
+    let unused = if daemon.config.library.iter().any(|item| item.kind.video()) {
+        playback_cache::KEEP_UNUSED
+    } else {
+        Duration::ZERO
+    };
+    thread::spawn(move || playback_cache::prune(unused));
     thread::spawn(move || startup_endpoint.post(Request::Startup(startup_enabled())));
     if !missing_thumbnails.is_empty() {
         let _ = thread::Builder::new()
@@ -912,6 +919,7 @@ impl Daemon {
         let mut rebuild = false;
         let mut hotkey_added = false;
         let mut deleted_thumbnail = None;
+        let mut deleted_copies = Vec::new();
         let mut applied = None;
         let notice = match command {
             Command::Status | Command::Exit => return Ok(None),
@@ -979,6 +987,20 @@ impl Daemon {
                     .position(|item| item.id == id)
                     .context("Wallpaper no longer exists")?;
                 let removed = config.library.remove(index);
+                if removed.kind.video()
+                    && let Some(source) = removed.path.as_deref()
+                    && !config.library.iter().any(|item| item.path == removed.path)
+                {
+                    let size = [removed.width, removed.height];
+                    deleted_copies = self
+                        .display_list
+                        .iter()
+                        .filter_map(|d| {
+                            playback_cache::proxy_path(source, size, [d.width, d.height])
+                        })
+                        .map(|(copy, _, _)| copy)
+                        .collect();
+                }
                 deleted_thumbnail = removed.thumbnail;
                 rebuild =
                     config.current == id || config.assignments.values().any(|item| item == &id);
@@ -1146,6 +1168,10 @@ impl Daemon {
             self.retry_failures = 0;
         }
         self.queue_proxy_jobs(replacement_jobs);
+        for copy in deleted_copies {
+            // A copy that is still open goes at a later start of the daemon.
+            let _ = fs::remove_file(copy);
+        }
         if let Some(path) = deleted_thumbnail
             && let Some(safe) = validate_thumbnail_path(&path)
         {

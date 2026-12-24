@@ -218,13 +218,10 @@ impl Studio {
 
     fn card(&mut self, ui: &mut Ui, r: Rect, preview_height: f32, item: &Wallpaper) {
         let selected = self.selected == item.id;
-        let applied = self.snapshot.config.current == item.id
-            || self
-                .snapshot
-                .config
-                .assignments
-                .values()
-                .any(|id| id == &item.id);
+        let applied = self
+            .snapshot
+            .config
+            .showing(&item.id, &self.snapshot.displays);
         let active = applied && self.snapshot.telemetry.status == deskbloom_shared::RESUME_MESSAGE;
         style::panel(ui.painter(), r, 10);
         let image = rect(
@@ -433,7 +430,13 @@ impl Studio {
                 if let Some(item) = item {
                     let r = rect(stack.left(), stack.top(), w, preview_space);
                     let title_y = r.top();
-                    let active = self.snapshot.config.assigned(&self.target) == item.id
+                    let config = &self.snapshot.config;
+                    let applied = if self.target.is_empty() {
+                        config.showing(&item.id, &self.snapshot.displays)
+                    } else {
+                        config.assigned(&self.target) == item.id
+                    };
+                    let active = applied
                         && self.snapshot.telemetry.status == deskbloom_shared::RESUME_MESSAGE;
                     style::clipped_text(
                         ui.painter(),
@@ -1141,11 +1144,28 @@ impl Studio {
             .map(|(message, error, _)| (message.as_str(), *error))
             .or(fallback);
         if let Some((message, error)) = current {
+            let width = area.width() - 32.0;
+            let text_width = width - if dismissible { 42.0 } else { 22.0 };
+            let colour = if error {
+                Color32::from_rgb(247, 171, 177)
+            } else {
+                TEXT
+            };
+            // Long messages take up to four lines instead of being cut off.
+            let mut job = egui::text::LayoutJob::simple(
+                message.into(),
+                egui::FontId::proportional(12.0),
+                colour,
+                text_width,
+            );
+            job.wrap.max_rows = 4;
+            let galley = ui.painter().layout_job(job);
+            let height = (galley.size().y + 18.0).max(34.0);
             let r = rect(
                 area.left() + 16.0,
-                area.bottom() - 46.0,
-                area.width() - 32.0,
-                34.0,
+                area.bottom() - 12.0 - height,
+                width,
+                height,
             );
             let mut top = child(ui, r, "notice");
             top.set_clip_rect(r);
@@ -1156,23 +1176,10 @@ impl Studio {
                 Stroke::new(1.0, EDGE),
                 StrokeKind::Inside,
             );
-            let text_rect = rect(
-                r.left() + 11.0,
-                r.top() + 1.0,
-                r.width() - if dismissible { 42.0 } else { 22.0 },
-                r.height() - 2.0,
-            );
-            style::clipped_text(
-                top.painter(),
-                text_rect,
-                message,
-                12.0,
-                if error {
-                    Color32::from_rgb(247, 171, 177)
-                } else {
-                    TEXT
-                },
-            );
+            let text_rect = rect(r.left() + 11.0, r.top() + 1.0, text_width, height - 2.0);
+            let text_top = r.center().y - galley.size().y * 0.5;
+            top.painter()
+                .galley(pos2(text_rect.left(), text_top), galley, colour);
             let mut dismiss = false;
             if dismissible {
                 let close_rect = rect(r.right() - 28.0, r.top() + 5.0, 24.0, 24.0);
