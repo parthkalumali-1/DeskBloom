@@ -185,6 +185,9 @@ pub(crate) fn plan(
     };
     let ready = fs::metadata(&cache)
         .is_ok_and(|metadata| metadata.is_file() && metadata.len() > MIN_CACHE_BYTES);
+    if ready {
+        deskbloom_shared::playback_cache::touch(&cache);
+    }
     Some(Plan {
         playback_path: if ready { cache } else { source.to_owned() },
         job: (!ready).then_some(job),

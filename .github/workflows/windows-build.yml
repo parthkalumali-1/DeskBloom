@@ -86,17 +86,16 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           NOTES: |-
-            DeskBloom 0.1.23
+            DeskBloom 0.1.24
 
             What’s New
 
-            * Added seven original interactive wallpapers: Quiet Valley, Resonance, Emberfield, Polar Veil, Neon Current, Block Grid, and Glass Circle. All react to your mouse; Resonance, Emberfield, Polar Veil, and Neon Current can also move with the audio your PC is playing.
-            * Added Effects controls for each interactive wallpaper, and one switch in Settings to turn all reactions off. Audio reactions are off until you turn them on and never use the microphone.
-            * Reduced memory use in the wallpaper engine and in the DeskBloom window.
-            * Made adding videos gentler: converting a video now runs at low priority with a processor limit.
-            * Made the installer much smaller. The five bundled videos and three older shaders are no longer included; updating removes them and shows a new wallpaper instead. Your own wallpapers are not affected.
-            * A missing or damaged wallpaper no longer stops playback on your other displays.
-            * Removed the website link from the library page.
+            * Fixed updates that could fail while DeskBloom was still closing and leave the wallpaper stopped. If an installation fails, the wallpaper now starts again.
+            * The wallpaper engine now sets up its graphics again after a display changes.
+            * Made the edges in Block Grid smoother.
+            * Fixed the Active label, which could appear on a wallpaper that no display was showing.
+            * Long messages in the DeskBloom window are no longer cut off.
+            * Removing a video now deletes its converted copies, and copies unused for 30 days are cleaned up.
 
             Installation
 

@@ -1,5 +1,5 @@
 #define AppName "DeskBloom"
-#define AppVersion "0.1.23"
+#define AppVersion "0.1.24"
 #define AppPublisher "Parth Kalumali"
 
 [Setup]
@@ -97,28 +97,62 @@ end;
 
 const
   WM_CLOSE = $0010;
+  StopTimeoutMs = 15000;
+  StopPollMs = 100;
+
+var
+  EngineStopped: Boolean;
+  Installed: Boolean;
+
+{ Windows refuses write access to a program file while any process runs it. }
+function IsProgramFree(const FileName: string): Boolean;
+var
+  Stream: TFileStream;
+begin
+  Result := True;
+  if not FileExists(FileName) then
+    Exit;
+  try
+    Stream := TFileStream.Create(FileName, fmOpenReadWrite or fmShareDenyNone);
+    Stream.Free;
+  except
+    Result := False;
+  end;
+end;
 
 procedure StopDeskBloomProcesses();
 var
   DaemonPath: string;
+  StudioPath: string;
   StudioHwnd: HWND;
   ResultCode: Integer;
-  Attempts: Integer;
+  Waited: Integer;
 begin
   DaemonPath := ExpandConstant('{app}\deskbloom-daemon.exe');
+  StudioPath := ExpandConstant('{app}\deskbloom-studio.exe');
   if CheckForMutexes('Local\DeskBloomDaemon') and FileExists(DaemonPath) then
+  begin
+    EngineStopped := True;
     Exec(DaemonPath, '--exit', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  end;
 
   StudioHwnd := FindWindowByWindowName('DeskBloom');
   if StudioHwnd <> 0 then
     PostMessage(StudioHwnd, WM_CLOSE, 0, 0);
 
-  Attempts := 0;
-  while (Attempts < 10) and (CheckForMutexes('Local\DeskBloomDaemon,Local\DeskBloomStudio') or (FindWindowByWindowName('DeskBloom') <> 0)) do
+  { The mutexes go away shortly before the processes do. Setup aborts a silent
+    update when a program is still closing, so wait for the files as well. }
+  Waited := 0;
+  while (Waited < StopTimeoutMs) and
+    (CheckForMutexes('Local\DeskBloomDaemon,Local\DeskBloomStudio') or
+     (FindWindowByWindowName('DeskBloom') <> 0) or
+     not IsProgramFree(DaemonPath) or not IsProgramFree(StudioPath)) do
   begin
-    Sleep(500);
-    Inc(Attempts);
+    Sleep(StopPollMs);
+    Waited := Waited + StopPollMs;
   end;
+  if Waited >= StopTimeoutMs then
+    Log('DeskBloom was still closing when the wait ended.');
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
@@ -131,6 +165,21 @@ procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep = ssInstall then
     StopDeskBloomProcesses();
+  if CurStep = ssPostInstall then
+    Installed := True;
+end;
+
+{ A cancelled or failed setup must not leave the desktop without a wallpaper. }
+procedure DeinitializeSetup();
+var
+  DaemonPath: string;
+  ResultCode: Integer;
+begin
+  if not EngineStopped or Installed then
+    Exit;
+  DaemonPath := ExpandConstant('{app}\deskbloom-daemon.exe');
+  if FileExists(DaemonPath) then
+    Exec(DaemonPath, '', ExpandConstant('{app}'), SW_SHOWNORMAL, ewNoWait, ResultCode);
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
