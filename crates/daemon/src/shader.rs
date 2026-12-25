@@ -32,6 +32,7 @@ use raw_window_handle::{
 use wgpu::*;
 use windows::Win32::{
     Foundation::{HWND, POINT},
+    Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1},
     UI::{
         Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON},
         WindowsAndMessaging::{
@@ -91,6 +92,8 @@ pub(crate) struct Gpu {
     pub(crate) device: Device,
     pub(crate) queue: Queue,
     lost: Arc<AtomicBool>,
+    /// Made before `instance`, to notice when its list of displays is out of date.
+    displays: Option<IDXGIFactory1>,
 }
 
 impl Gpu {
@@ -108,9 +111,13 @@ impl Gpu {
         surface: impl Fn(&Instance) -> Result<Option<Surface<'static>>>,
     ) -> Result<(Self, Option<Surface<'static>>)> {
         let attempt = |backends| -> Result<_> {
+            // SAFETY: Creates a DXGI object that this structure owns.
+            let displays = unsafe { CreateDXGIFactory1() }.ok();
             let instance = Self::instance(backends);
             let surface = surface(&instance)?;
-            Ok((Self::new(instance, surface.as_ref())?, surface))
+            let mut gpu = Self::new(instance, surface.as_ref())?;
+            gpu.displays = displays;
+            Ok((gpu, surface))
         };
         let direct3d = attempt(Backends::DX12);
         if let Ok((gpu, _)) = &direct3d
@@ -130,6 +137,16 @@ impl Gpu {
     /// Whether the driver dropped this device, so a new one is needed.
     pub(crate) fn lost(&self) -> bool {
         self.lost.load(Ordering::Relaxed)
+    }
+
+    /// Whether displays or graphics cards changed since this device was opened,
+    /// for example after sleep. Drawing on with the old one appears to make
+    /// Windows list them again for every frame, and that memory adds up.
+    pub(crate) fn outdated(&self) -> bool {
+        self.displays
+            .as_ref()
+            // SAFETY: Read-only query on a live factory.
+            .is_some_and(|factory| !unsafe { factory.IsCurrent() }.as_bool())
     }
 
     fn new(instance: Instance, surface: Option<&Surface<'_>>) -> Result<Self> {
@@ -196,6 +213,7 @@ impl Gpu {
             device,
             queue,
             lost,
+            displays: None,
         })
     }
 }

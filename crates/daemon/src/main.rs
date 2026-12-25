@@ -657,7 +657,7 @@ impl Daemon {
 
     /// Open the wallpapers `config` asks for, on the graphics device in use.
     fn build_engine(&mut self, config: &Config) -> Result<Engine> {
-        let mut gpu = self.gpu.take().filter(|gpu| !gpu.lost());
+        let mut gpu = self.gpu.take().filter(|gpu| !gpu.lost() && !gpu.outdated());
         let engine = Engine::new(config, &self.display_list, self.hwnd, &mut gpu)?;
         // Keep the device only while something draws with it.
         self.gpu = gpu.filter(|_| engine.shaders(config).next().is_some());
@@ -787,7 +787,16 @@ impl Daemon {
             self.refresh();
         } else if now.duration_since(self.last_watchdog) >= Duration::from_secs(2) {
             self.last_watchdog = now;
-            if self.engine.as_ref().is_some_and(|e| !e.healthy()) {
+            if self.gpu.as_ref().is_some_and(|gpu| gpu.outdated()) {
+                append_log(
+                    "daemon.log",
+                    "INFO",
+                    "Displays or graphics changed; opening the graphics device again",
+                );
+                self.engine.take();
+                self.gpu.take();
+                self.refresh();
+            } else if self.engine.as_ref().is_some_and(|e| !e.healthy()) {
                 self.refresh();
             } else {
                 self.retry_failed_layers();
