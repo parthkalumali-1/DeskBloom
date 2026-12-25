@@ -140,8 +140,7 @@ impl Gpu {
     }
 
     /// Whether displays or graphics cards changed since this device was opened,
-    /// for example after sleep. Drawing on with the old one appears to make
-    /// Windows list them again for every frame, and that memory adds up.
+    /// for example after sleep. Its list of displays is then out of date.
     pub(crate) fn outdated(&self) -> bool {
         self.displays
             .as_ref()

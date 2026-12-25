@@ -91,7 +91,8 @@ jobs:
             What’s New
 
             * Fixed updates that could fail while DeskBloom was still closing and leave the wallpaper stopped. If an installation fails, the wallpaper now starts again.
-            * Made the edges in Block Grid smoother and reduced the graphics work it needs.
+            * The wallpaper engine now sets up its graphics again after a display changes.
+            * Made the edges in Block Grid smoother.
             * Fixed the Active label, which could appear on a wallpaper that no display was showing.
             * Long messages in the DeskBloom window are no longer cut off.
             * Removing a video now deletes its converted copies, and copies unused for 30 days are cleaned up.
