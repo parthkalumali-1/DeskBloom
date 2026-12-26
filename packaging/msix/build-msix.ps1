@@ -1,7 +1,9 @@
 [CmdletBinding()]
 param(
     [ValidatePattern('^\d+\.\d+\.\d+\.\d+$')]
-    [string]$Version = '0.1.24.0'
+    [string]$Version = '0.1.25.0',
+    # Build without installing and removing DeskBloom on this computer.
+    [switch]$SkipInstallTest
 )
 
 $ErrorActionPreference = 'Stop'
@@ -20,8 +22,13 @@ if (-not $env:RUNNER_TEMP) {
 }
 New-Item -ItemType Directory -Force -Path $dist | Out-Null
 
-Write-Host 'Building and verifying the existing DeskBloom Windows binaries and runtime files...'
-& (Join-Path $root 'installer\ci-build.ps1')
+if ($SkipInstallTest) {
+    Write-Host 'Building the DeskBloom Windows binaries and runtime files...'
+    & (Join-Path $root 'installer\build.ps1')
+} else {
+    Write-Host 'Building and verifying the existing DeskBloom Windows binaries and runtime files...'
+    & (Join-Path $root 'installer\ci-build.ps1')
+}
 if ($LASTEXITCODE -ne 0) {
     throw "The existing Windows build/installer verification failed with exit code $LASTEXITCODE."
 }
@@ -84,44 +91,8 @@ foreach ($relative in @(
 
 $assets = Join-Path $packageStage 'Assets'
 New-Item -ItemType Directory -Force -Path $assets | Out-Null
-$sourceLogo = Join-Path $root 'assets\brand\deskbloom_logo_512.png'
-if (-not (Test-Path -LiteralPath $sourceLogo -PathType Leaf)) {
-    throw "Missing DeskBloom source logo: $sourceLogo"
-}
-
-Add-Type -AssemblyName System.Drawing
-$sourceImage = [System.Drawing.Image]::FromFile($sourceLogo)
-try {
-    foreach ($entry in @(
-        @{ Name = 'StoreLogo.png'; Size = 50 },
-        @{ Name = 'Square44x44Logo.png'; Size = 44 },
-        @{ Name = 'Square150x150Logo.png'; Size = 150 }
-    )) {
-        $bitmap = [System.Drawing.Bitmap]::new(
-            $entry.Size,
-            $entry.Size,
-            [System.Drawing.Imaging.PixelFormat]::Format32bppArgb
-        )
-        try {
-            $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
-            try {
-                $graphics.Clear([System.Drawing.Color]::Transparent)
-                $graphics.CompositingQuality = [System.Drawing.Drawing2D.CompositingQuality]::HighQuality
-                $graphics.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
-                $graphics.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
-                $graphics.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::HighQuality
-                $graphics.DrawImage($sourceImage, 0, 0, $entry.Size, $entry.Size)
-            } finally {
-                $graphics.Dispose()
-            }
-            $bitmap.Save((Join-Path $assets $entry.Name), [System.Drawing.Imaging.ImageFormat]::Png)
-        } finally {
-            $bitmap.Dispose()
-        }
-    }
-} finally {
-    $sourceImage.Dispose()
-}
+# The supplied icon exports, used as they are.
+Copy-Item -Path (Join-Path $PSScriptRoot 'Assets\*.png') -Destination $assets
 
 $manifest = (Get-Content -LiteralPath $manifestTemplate -Raw).Replace('__VERSION__', $Version)
 $manifestPath = Join-Path $packageStage 'AppxManifest.xml'
@@ -139,6 +110,14 @@ $makeAppx = Get-ChildItem -LiteralPath $sdkRoot -Filter 'MakeAppx.exe' -Recurse 
     Select-Object -First 1
 if (-not $makeAppx) {
     throw "MakeAppx.exe was not found under $sdkRoot. Install the Windows 10/11 SDK."
+}
+
+# Without an index Windows would ignore the scaled icons.
+$makePri = Join-Path $makeAppx.DirectoryName 'makepri.exe'
+$priPath = Join-Path $packageStage 'resources.pri'
+& $makePri new /pr $packageStage /cf (Join-Path $PSScriptRoot 'priconfig.xml') /mn $manifestPath /of $priPath /o
+if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $priPath -PathType Leaf)) {
+    throw "MakePri could not index the package icons (exit code $LASTEXITCODE)."
 }
 
 if (Test-Path -LiteralPath $packagePath) {
@@ -168,12 +147,18 @@ if ($identity.Name -ne 'ParthKalumali.DeskBloom' -or
     throw 'The generated MSIX identity does not match the reserved Microsoft Store identity.'
 }
 
-foreach ($relative in @('deskbloom-studio.exe', 'deskbloom-daemon.exe', 'Assets\StoreLogo.png', 'Assets\Square44x44Logo.png', 'Assets\Square150x150Logo.png')) {
+foreach ($relative in @('deskbloom-studio.exe', 'deskbloom-daemon.exe', 'resources.pri', 'Assets\StoreLogo.scale-100.png', 'Assets\Square44x44Logo.scale-100.png', 'Assets\Square44x44Logo.targetsize-32_altform-unplated.png', 'Assets\Square150x150Logo.scale-100.png')) {
     if (-not (Test-Path -LiteralPath (Join-Path $verifyDir $relative) -PathType Leaf)) {
         throw "The generated MSIX is missing required content: $relative"
     }
 }
-$media = @(Get-ChildItem -LiteralPath $verifyDir -Recurse -File -Include '*.mp4', '*.webm', '*.mkv')
+foreach ($program in @('deskbloom-studio.exe', 'deskbloom-daemon.exe')) {
+    $built = (Get-Item -LiteralPath (Join-Path $verifyDir $program)).VersionInfo.ProductVersion
+    if ($built -ne ($Version -replace '\.0$', '')) {
+        throw "$program is version $built, not $Version."
+    }
+}
+$media = @(Get-ChildItem -LiteralPath $verifyDir -Recurse -File | Where-Object { $_.Extension -in '.mp4', '.webm', '.mkv' })
 if ($media.Count -ne 0) {
     throw "The generated MSIX contains bundled video files: $($media.Name -join ', ')"
 }

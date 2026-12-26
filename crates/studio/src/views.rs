@@ -12,7 +12,9 @@ use eframe::egui::{
 
 use crate::{
     Dialog, Filter, Page, Studio, UpdateState,
+    art::{self, Art},
     style::{self, ACCENT, EDGE, MUTED, TEXT, Tone, button, child, icon, rect, tag, text, toggle},
+    winter,
 };
 
 impl Studio {
@@ -66,6 +68,8 @@ impl Studio {
         };
         let search = rect(x, y_search, search_width, 34.0);
         style::panel(ui.painter(), search, 6);
+        winter::cap(ui, search, 6.0, 8.0, 1);
+        winter::snowman(ui, search, search.right() - 46.0);
         icon(ui, rect(x + 11.0, y_search + 9.0, 16.0, 16.0), "search");
         ui.put(
             rect(x + 32.0, y_search + 3.0, search_width - 39.0, 28.0),
@@ -202,13 +206,15 @@ impl Studio {
                     vec2(width, items.len().div_ceil(3) as f32 * (height + gap)),
                     Sense::hover(),
                 );
-                for (row, cards) in items.chunks(3).enumerate() {
-                    for (column, item) in cards.iter().enumerate() {
+                for (index, item) in items.iter().enumerate() {
+                    let (row, column) = (index / 3, index % 3);
+                    {
                         let x = allocated.left() + 2.0 + column as f32 * (card_width + gap);
                         let y = allocated.top() + 2.0 + row as f32 * (height + gap);
                         let r = rect(x, y, card_width, height);
                         if ui.clip_rect().intersects(r) {
                             self.card(&mut child(ui, r, &item.id), r, preview_height, item);
+                            winter::cap(ui, r, 10.0, 7.0, 20 + index as u32);
                         }
                     }
                 }
@@ -465,15 +471,9 @@ impl Studio {
                     }
                 } else {
                     style::panel(ui.painter(), stack, 10);
-                    let logo = rect(stack.center().x - 42.0, stack.top() + 30.0, 84.0, 84.0);
-                    ui.put(
-                        logo,
-                        egui::Image::from_bytes(
-                            "bytes://deskbloom-empty-brand.png",
-                            include_bytes!("../../../assets/brand/deskbloom_logo_512.png"),
-                        )
-                        .fit_to_exact_size(logo.size()),
-                    );
+                    winter::cap(ui, stack, 10.0, 7.0, 2);
+                    let logo = rect(stack.center().x - 52.0, stack.top() + 18.0, 104.0, 104.0);
+                    art::paint(ui, Art::Logo, logo, 12);
                     text(
                         ui.painter(),
                         pos2(stack.center().x, stack.top() + 139.0),
@@ -549,6 +549,7 @@ impl Studio {
 
     fn effects_panel(&mut self, ui: &mut Ui, r: Rect, item: &Wallpaper, rows: &[EffectRow]) {
         style::panel(ui.painter(), r, 10);
+        winter::cap(ui, r, 10.0, 6.0, 4);
         section_heading(ui, r, "shaders", "Effects");
         if item.inputs().reactive && self.effects.1 != Effects::default() {
             let reset = rect(r.right() - 62.0, r.top() + 8.0, 52.0, 24.0);
@@ -676,6 +677,7 @@ impl Studio {
 
     fn playback(&mut self, ui: &mut Ui, r: Rect) {
         style::panel(ui.painter(), r, 10);
+        winter::cap(ui, r, 10.0, 7.0, 3);
         section_heading(ui, r, "play", "Playback & Performance");
         let (x, y) = (r.left() + 10.0, r.top());
         let config = self.snapshot.config.clone();
@@ -890,6 +892,18 @@ impl Studio {
     }
 
     fn settings(&mut self, ui: &mut Ui) {
+        group(ui, "Appearance", |ui| {
+            let winter = self.snapshot.config.winter_effects;
+            if setting(ui, "Winter effects", winter) {
+                self.command(Command::SetWinterEffects(!winter));
+            }
+            let hint = if winter && self.winter.reduced_motion {
+                "Animation effects are off in Windows, so the snow stays still."
+            } else {
+                "Snow and a snowman in this window. It pauses while the window is hidden."
+            };
+            ui.label(RichText::new(hint).color(MUTED));
+        });
         group(ui, "Windows integration", |ui| {
             let startup = self.snapshot.startup;
             if setting(ui, "Start DeskBloom with Windows", startup) {
@@ -1012,6 +1026,12 @@ impl Studio {
             }
         });
         group(ui, "About DeskBloom", |ui| {
+            let (logo, _) = ui.allocate_exact_size(Vec2::splat(168.0), Sense::hover());
+            art::paint(ui, Art::Logo, logo, 14);
+            ui.label(format!(
+                "DeskBloom {}",
+                deskbloom_shared::updater::CURRENT_VERSION
+            ));
             ui.label("Made by Parth");
             ui.horizontal_wrapped(|ui| {
                 ui.hyperlink_to(
@@ -1281,7 +1301,7 @@ fn section_heading(ui: &Ui, r: Rect, symbol: &str, title: &str) {
 }
 
 fn group(ui: &mut Ui, title: &str, content: impl FnOnce(&mut Ui)) {
-    egui::Frame::new()
+    let frame = egui::Frame::new()
         .fill(Color32::from_rgb(31, 29, 44))
         .stroke(Stroke::new(1.0, EDGE))
         .corner_radius(10)
@@ -1292,6 +1312,8 @@ fn group(ui: &mut Ui, title: &str, content: impl FnOnce(&mut Ui)) {
             ui.add_space(5.0);
             content(ui);
         });
+    let seed = title.bytes().fold(100, |sum, byte| sum + u32::from(byte));
+    winter::cap(ui, frame.response.rect, 10.0, 7.0, seed);
     ui.add_space(4.0);
 }
 

@@ -6,7 +6,7 @@ use eframe::egui::{
 pub const TEXT: Color32 = Color32::from_rgb(247, 245, 253);
 pub const MUTED: Color32 = Color32::from_rgb(169, 169, 189);
 pub const EDGE: Color32 = Color32::from_rgb(65, 61, 87);
-pub const ACCENT: Color32 = Color32::from_rgb(77, 225, 193);
+pub const ACCENT: Color32 = Color32::from_rgb(182, 75, 255);
 const HOVER: Color32 = Color32::from_rgba_premultiplied(18, 18, 18, 18);
 
 pub fn style(ctx: &egui::Context) {
@@ -29,13 +29,14 @@ pub fn style(ctx: &egui::Context) {
     value.visuals = egui::Visuals::dark();
     value.visuals.override_text_color = Some(TEXT);
     value.visuals.panel_fill = Color32::TRANSPARENT;
-    value.visuals.window_fill = Color32::from_rgb(18, 28, 31);
-    value.visuals.extreme_bg_color = Color32::from_rgb(14, 22, 25);
-    value.visuals.selection.bg_fill = Color32::from_rgb(24, 112, 98);
-    value.visuals.widgets.inactive.bg_fill = Color32::from_rgb(28, 42, 44);
-    value.visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(28, 42, 44);
+    value.visuals.window_fill = Color32::from_rgb(20, 13, 36);
+    value.visuals.extreme_bg_color = Color32::from_rgb(13, 8, 24);
+    value.visuals.selection.bg_fill = Color32::from_rgb(96, 44, 170);
+    value.visuals.widgets.inactive.bg_fill = Color32::from_rgb(38, 27, 62);
+    value.visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(38, 27, 62);
     value.visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, EDGE);
     value.visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT);
+    value.visuals.hyperlink_color = Color32::from_rgb(213, 155, 255);
     value.visuals.slider_trailing_fill = true;
     value.spacing.item_spacing = vec2(8.0, 8.0);
     value.spacing.button_padding = vec2(9.0, 5.0);
@@ -77,11 +78,11 @@ pub fn clipped_text(painter: &Painter, r: Rect, label: &str, size: f32, color: C
 pub fn background(p: &Painter, r: Rect, nav: Rect, inspector: Rect, header: Rect) {
     let mesh_color = |x: f32, y: f32| {
         let blobs = [
-            (0.15, 0.57, 23.0, [5.0, 20.0, 22.0]),
-            (0.77, 0.13, 29.0, [4.0, 14.0, 18.0]),
-            (0.82, 0.95, 19.0, [10.0, 24.0, 25.0]),
+            (0.15, 0.57, 23.0, [14.0, 7.0, 32.0]),
+            (0.77, 0.13, 29.0, [17.0, 8.0, 36.0]),
+            (0.82, 0.95, 19.0, [20.0, 9.0, 34.0]),
         ];
-        let mut rgb = [10.0, 18.0, 21.0];
+        let mut rgb = [8.0, 5.0, 18.0];
         for (cx, cy, falloff, shade) in blobs {
             let glow = (-(f32::powi(x - cx, 2) + f32::powi(y - cy, 2)) * falloff).exp();
             for i in 0..3 {
@@ -366,7 +367,6 @@ pub fn child(ui: &mut Ui, r: Rect, id: &str) -> Ui {
 
 pub fn icon(ui: &Ui, r: Rect, name: &str) {
     let bytes: &'static [u8] = match name {
-        "mark" => include_bytes!("../../../assets/brand/deskbloom_mark.svg"),
         "library" => include_bytes!("../../../assets/icons/library.svg"),
         "shaders" => include_bytes!("../../../assets/icons/shaders.svg"),
         "gaming" => include_bytes!("../../../assets/icons/gaming.svg"),

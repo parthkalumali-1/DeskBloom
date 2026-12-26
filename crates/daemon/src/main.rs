@@ -502,11 +502,18 @@ impl Tray {
             }
         }));
         let mut reader = png::Decoder::new(Cursor::new(include_bytes!(
-            "../../../assets/brand/deskbloom_tray.png"
+            "../../../assets/brand/icons/32.png"
         )))
         .read_info()?;
         let mut bytes = vec![0; reader.output_buffer_size().context("Invalid tray icon")?];
         let info = reader.next_frame(&mut bytes)?;
+        // The supplied icon has no transparency.
+        if info.color_type == png::ColorType::Rgb {
+            bytes = bytes
+                .chunks_exact(3)
+                .flat_map(|pixel| [pixel[0], pixel[1], pixel[2], 255])
+                .collect();
+        }
         let icon = Icon::from_rgba(bytes, info.width, info.height)?;
         let icon = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
@@ -1108,6 +1115,10 @@ impl Daemon {
             }
             Command::SetAutoUpdate(value) => {
                 config.auto_update = value;
+                None
+            }
+            Command::SetWinterEffects(value) => {
+                config.winter_effects = value;
                 None
             }
             Command::SetStartup(value) => {

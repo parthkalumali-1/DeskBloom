@@ -1,9 +1,11 @@
 #![windows_subsystem = "windows"]
 
+mod art;
 mod live_preview;
 mod style;
 mod video_preview;
 mod views;
+mod winter;
 
 use std::{
     collections::HashMap,
@@ -26,7 +28,7 @@ use deskbloom_shared::{
 };
 use eframe::egui::{
     self, Align2, Color32, Context, Image, Rect, Stroke, StrokeKind, Ui, Vec2, ViewportCommand,
-    pos2, vec2,
+    emath::GuiRounding, pos2, vec2,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::{
@@ -303,9 +305,9 @@ fn build_native_options(transparent: bool, backends: wgpu::Backends) -> eframe::
             desc
         });
     }
-    if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!(
-        "../../../assets/brand/deskbloom_logo_512.png"
-    )) {
+    if let Ok(icon) =
+        eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/brand/icons/256.png"))
+    {
         options.viewport = options.viewport.with_icon(icon);
     }
     options
@@ -322,9 +324,11 @@ fn run_studio(transparent: bool, backends: wgpu::Backends) -> eframe::Result {
             if transparent {
                 let _ = window_vibrancy::apply_acrylic(cc, Some((18, 15, 28, 215)));
             }
+            let mut window = 0;
             if let Ok(handle) = cc.window_handle()
                 && let RawWindowHandle::Win32(win32) = handle.as_raw()
             {
+                window = win32.hwnd.get();
                 // SAFETY: eframe owns this HWND; DWM copies the preference.
                 let _ = unsafe {
                     DwmSetWindowAttribute(
@@ -341,6 +345,7 @@ fn run_studio(transparent: bool, backends: wgpu::Backends) -> eframe::Result {
                 &cc.egui_ctx,
                 cc.wgpu_render_state.clone(),
                 transparent,
+                window,
             )))
         }),
     )
@@ -478,6 +483,14 @@ enum Dialog {
     Remove { id: String, title: String },
 }
 
+/// The startup screen, with the time each step began.
+enum Splash {
+    Waiting,
+    Shown(Instant),
+    Fading(Instant),
+    Done,
+}
+
 enum UpdateState {
     Idle,
     Checking,
@@ -550,6 +563,8 @@ struct Studio {
     /// Ask the daemon for live audio levels more often.
     fast_status: Arc<AtomicBool>,
     transparent: bool,
+    winter: winter::Winter,
+    splash: Splash,
 }
 
 impl Studio {
@@ -557,6 +572,7 @@ impl Studio {
         ctx: &Context,
         render: Option<eframe::egui_wgpu::RenderState>,
         transparent: bool,
+        window: isize,
     ) -> Self {
         updater::cleanup_old_updates();
         let config = Config::default();
@@ -602,6 +618,8 @@ impl Studio {
             started_at: Instant::now(),
             pending_install: None,
             transparent,
+            winter: winter::Winter::new(window),
+            splash: Splash::Waiting,
         }
     }
 
@@ -616,6 +634,39 @@ impl Studio {
         }
         if self.update_cmds.send((manual, auto_update)).is_err() && manual {
             self.update_state = UpdateState::Failed("Update worker stopped".into());
+        }
+    }
+
+    /// How much of the window the startup screen covers, from 1 to 0. It waits
+    /// for the settings, but never keeps Studio back for long.
+    fn splash_cover(&mut self, ctx: &Context) -> f32 {
+        const FADE: f32 = 0.25;
+        match self.splash {
+            Splash::Done => 0.0,
+            Splash::Waiting => {
+                self.splash = Splash::Shown(Instant::now());
+                ctx.request_repaint();
+                1.0
+            }
+            Splash::Shown(since) => {
+                let shown = since.elapsed().as_secs_f32();
+                if shown >= 2.5 || (shown >= 0.9 && self.connected) {
+                    self.splash = Splash::Fading(Instant::now());
+                    ctx.request_repaint();
+                } else {
+                    ctx.request_repaint_after(Duration::from_millis(50));
+                }
+                1.0
+            }
+            Splash::Fading(since) => {
+                let left = 1.0 - since.elapsed().as_secs_f32() / FADE;
+                if left <= 0.0 || self.winter.reduced_motion {
+                    self.splash = Splash::Done;
+                    return 0.0;
+                }
+                ctx.request_repaint();
+                left
+            }
         }
     }
 
@@ -814,17 +865,9 @@ impl Studio {
     }
 
     fn header(&self, ui: &mut Ui, r: Rect) {
-        let size = 27.0;
-        let mark = rect(r.left() + 18.0, r.center().y - size * 0.5, size, size);
-        ui.put(
-            mark,
-            Image::from_bytes(
-                "bytes://deskbloom-brand-header.png",
-                include_bytes!("../../../assets/brand/deskbloom_logo_512.png"),
-            )
-            .fit_to_exact_size(mark.size())
-            .corner_radius(7),
-        );
+        let size = 32.0;
+        let mark = rect(r.left() + 16.0, r.center().y - size * 0.5, size, size);
+        art::paint(ui, art::Art::Icon, mark, 7);
         ui.put(
             rect(r.left() + 54.0, r.center().y - 13.0, 157.0, 26.0),
             egui::Label::new(
@@ -840,6 +883,7 @@ impl Studio {
         let t = &self.snapshot.telemetry;
         let pill = Rect::from_center_size(r.center(), vec2(397.0, 30.0));
         style::panel(p, pill, 8);
+        winter::cap(ui, pill, 8.0, 4.5, 5);
         let online = if self.connected {
             Color32::from_rgb(67, 228, 146)
         } else {
@@ -911,7 +955,7 @@ impl eframe::App for Studio {
         if self.transparent {
             [0.0; 4]
         } else {
-            [16.0 / 255.0, 17.0 / 255.0, 28.0 / 255.0, 1.0]
+            [8.0 / 255.0, 5.0 / 255.0, 18.0 / 255.0, 1.0]
         }
     }
 
@@ -1019,6 +1063,14 @@ impl eframe::App for Studio {
 
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
         let root = ui.max_rect();
+        // Until the settings have arrived there may be a choice to turn it off.
+        let snow = self.connected && self.snapshot.config.winter_effects;
+        self.winter.begin(ui.ctx(), snow);
+        let cover = self.splash_cover(ui.ctx());
+        if cover >= 1.0 {
+            splash(ui, root, 1.0);
+            return;
+        }
         let inspector_width = (root.width() * 0.278).clamp(278.0, 325.0);
         let header = rect(root.left(), root.top(), root.width(), 50.0);
         let nav = rect(root.left(), header.bottom(), root.width(), 54.0);
@@ -1039,6 +1091,7 @@ impl eframe::App for Studio {
             pos2(inspector.left(), root.bottom()),
         );
         style::background(ui.painter(), root, nav, inspector, header);
+        self.winter.far_snow(ui.painter(), root);
         self.header(&mut child(ui, header, "header"), header);
         let mut nav_ui = child(ui, nav, "nav");
         let mut x = nav.left() + 14.0;
@@ -1083,17 +1136,17 @@ impl eframe::App for Studio {
             coffee_painter.rect_filled(
                 coffee.expand(5.0),
                 12.0,
-                Color32::from_rgba_unmultiplied(77, 225, 193, 24),
+                Color32::from_rgba_unmultiplied(182, 75, 255, 24),
             );
         }
-        coffee_painter.rect_filled(coffee, 8.0, Color32::from_rgb(18, 28, 31));
+        coffee_painter.rect_filled(coffee, 8.0, Color32::from_rgb(20, 13, 36));
         coffee_painter.rect_stroke(
             coffee,
             8.0,
             Stroke::new(
                 1.0,
                 if coffee_response.hovered() {
-                    Color32::from_rgb(77, 225, 193)
+                    style::ACCENT
                 } else {
                     Color32::from_white_alpha(110)
                 },
@@ -1144,23 +1197,23 @@ impl eframe::App for Studio {
                 painter.rect_filled(
                     social.expand(5.0),
                     13.0,
-                    Color32::from_rgba_unmultiplied(77, 225, 193, 24),
+                    Color32::from_rgba_unmultiplied(182, 75, 255, 24),
                 );
             }
             painter.rect_filled(
                 social,
                 9.0,
                 if response.hovered() {
-                    Color32::from_rgb(40, 71, 67)
+                    Color32::from_rgb(62, 40, 104)
                 } else {
-                    Color32::from_rgb(28, 42, 44)
+                    Color32::from_rgb(38, 27, 62)
                 },
             );
             if response.hovered() {
                 painter.rect_stroke(
                     social,
                     9.0,
-                    Stroke::new(1.0, Color32::from_rgb(77, 225, 193)),
+                    Stroke::new(1.0, style::ACCENT),
                     StrokeKind::Inside,
                 );
             }
@@ -1192,10 +1245,32 @@ impl eframe::App for Studio {
         }
         let right = inspector.shrink2(vec2(14.0, 15.0));
         self.inspector(&mut child(ui, right, "inspector"), right);
+        self.winter.snowbank(ui.painter(), root);
+        self.winter.near_snow(ui.painter(), root);
         self.draw_dialog(ui.ctx());
         self.draw_update_overlay(ui.ctx());
         self.notifications(ui, content);
+        self.winter.schedule(ui.ctx());
+        if cover > 0.0 {
+            splash(ui, root, cover);
+        }
     }
+}
+
+/// The startup screen: the original logo, uncropped, on its own near-black.
+fn splash(ui: &mut Ui, root: Rect, opacity: f32) {
+    let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(root));
+    ui.set_opacity(opacity);
+    ui.painter()
+        .rect_filled(root, 0.0, Color32::from_rgb(3, 2, 9));
+    let side = (root.size().min_elem() * 0.62).round();
+    art::paint(
+        &ui,
+        art::Art::Logo,
+        Rect::from_center_size(root.center(), Vec2::splat(side))
+            .round_to_pixels(ui.pixels_per_point()),
+        24,
+    );
 }
 
 fn connection(

@@ -221,6 +221,8 @@ pub struct Config {
     /// Automatically check, download, and install verified GitHub updates on Studio launch.
     #[serde(default = "default_true")]
     pub auto_update: bool,
+    /// Show snow in Studio. Windows' own animation setting still applies.
+    pub winter_effects: bool,
 }
 
 fn default_true() -> bool {
@@ -250,6 +252,7 @@ impl Default for Config {
             registered_builtins: Vec::new(),
             notice: None,
             auto_update: true,
+            winter_effects: true,
         }
     }
 }
@@ -1129,6 +1132,7 @@ pub enum Command {
     SetFullscreenPause(bool),
     SetBatteryPause(bool),
     SetAutoUpdate(bool),
+    SetWinterEffects(bool),
     DismissNotice,
     ClearAssignment(String),
     Exit,
@@ -1230,6 +1234,19 @@ mod tests {
         let ok = validate_local_file(tmp.path(), Some(1024)).unwrap();
         assert!(ok.is_file());
         assert!(validate_local_file(tmp.path(), Some(1)).is_err());
+    }
+
+    #[test]
+    fn winter_effects_are_on_for_older_settings_and_stay_off_once_chosen() {
+        let mut config: Config = serde_json::from_str(r#"{"volume":35}"#).unwrap();
+        assert!(config.winter_effects && config.volume == 35);
+        config.winter_effects = false;
+        let saved = serde_json::to_string(&config).unwrap();
+        assert!(
+            !serde_json::from_str::<Config>(&saved)
+                .unwrap()
+                .winter_effects
+        );
     }
 
     #[test]
