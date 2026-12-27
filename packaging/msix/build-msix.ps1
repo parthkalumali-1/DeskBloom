@@ -115,9 +115,30 @@ if (-not $makeAppx) {
 # Without an index Windows would ignore the scaled icons.
 $makePri = Join-Path $makeAppx.DirectoryName 'makepri.exe'
 $priPath = Join-Path $packageStage 'resources.pri'
-& $makePri new /pr $packageStage /cf (Join-Path $PSScriptRoot 'priconfig.xml') /mn $manifestPath /of $priPath /o
+# Index a folder that holds only the icons, so that they keep their Assets\ path.
+$priRoot = Join-Path $dist 'DeskBloom-PRI'
+if (Test-Path -LiteralPath $priRoot) {
+    Remove-Item -LiteralPath $priRoot -Recurse -Force
+}
+New-Item -ItemType Directory -Path $priRoot | Out-Null
+Copy-Item -LiteralPath $assets -Destination $priRoot -Recurse
+& $makePri new /pr $priRoot /cf (Join-Path $PSScriptRoot 'priconfig.xml') /mn $manifestPath /of $priPath /o
 if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $priPath -PathType Leaf)) {
     throw "MakePri could not index the package icons (exit code $LASTEXITCODE)."
+}
+
+# Every icon named in the manifest must be found through the index.
+$priDump = Join-Path $dist 'DeskBloom-PRI.xml'
+& $makePri dump /if $priPath /of $priDump /o
+if ($LASTEXITCODE -ne 0) {
+    throw "MakePri could not read the icon index (exit code $LASTEXITCODE)."
+}
+$indexed = @(([xml](Get-Content -LiteralPath $priDump -Raw)).SelectNodes('//NamedResource') | ForEach-Object { $_.uri })
+foreach ($match in [regex]::Matches($manifest, 'Assets\\[^"<]+\.png')) {
+    $uri = 'ms-resource://ParthKalumali.DeskBloom/Files/' + $match.Value.Replace('\', '/')
+    if ($indexed -notcontains $uri) {
+        throw "The icon index does not contain $($match.Value)."
+    }
 }
 
 if (Test-Path -LiteralPath $packagePath) {
