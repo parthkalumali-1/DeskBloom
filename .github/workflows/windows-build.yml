@@ -52,6 +52,9 @@ jobs:
         # Also draws every built-in wallpaper; the output shows the graphics adapter used.
         run: cargo test -p deskbloom-daemon --locked --target x86_64-pc-windows-msvc -- --nocapture
 
+      - name: Test Studio
+        run: cargo test -p deskbloom-studio --locked --target x86_64-pc-windows-msvc
+
       - name: Build release executables
         if: github.event_name == 'pull_request' || (github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/v'))
         run: cargo build --workspace --release --locked --target x86_64-pc-windows-msvc
@@ -86,16 +89,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           NOTES: |-
-            DeskBloom 0.1.24
+            DeskBloom 0.1.25 — Winter Update
 
             What’s New
 
-            * Fixed updates that could fail while DeskBloom was still closing and leave the wallpaper stopped. If an installation fails, the wallpaper now starts again.
-            * The wallpaper engine now sets up its graphics again after a display changes.
-            * Made the edges in Block Grid smoother.
-            * Fixed the Active label, which could appear on a wallpaper that no display was showing.
-            * Long messages in the DeskBloom window are no longer cut off.
-            * Removing a video now deletes its converted copies, and copies unused for 30 days are cleaned up.
+            * The new DeskBloom neon lotus logo, on the app icon, the startup screen and in Settings.
+            * Darker purple colours in the DeskBloom window.
+            * Winter effects: gentle snowfall, snow resting on the search bar, cards and panels, and a small snowman.
+            * Turn winter effects off under Settings → Appearance. They also follow the Windows animation setting and pause while the window is hidden.
 
             Installation
 

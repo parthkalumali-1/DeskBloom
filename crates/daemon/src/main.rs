@@ -55,7 +55,7 @@ use windows::Win32::{
         WindowsAndMessaging::*,
     },
 };
-use windows::core::w;
+use windows::core::HSTRING;
 
 const HOTKEY: i32 = 1;
 
@@ -114,8 +114,9 @@ fn run() -> Result<()> {
     }
     // Enforce a single daemon instance cleanly so logon + Studio launches never race on the pipe.
     // SAFETY: Creates or opens a per-session named mutex for the daemon lifetime.
-    let mutex = unsafe { CreateMutexW(None, true, w!("Local\\DeskBloomDaemon")) }
-        .context("Create DeskBloom daemon singleton")?;
+    let lock = HSTRING::from(deskbloom_shared::lock_name("Daemon")?);
+    let mutex =
+        unsafe { CreateMutexW(None, true, &lock) }.context("Create DeskBloom daemon singleton")?;
     struct MutexGuard(windows::Win32::Foundation::HANDLE);
     impl Drop for MutexGuard {
         fn drop(&mut self) {
@@ -502,11 +503,18 @@ impl Tray {
             }
         }));
         let mut reader = png::Decoder::new(Cursor::new(include_bytes!(
-            "../../../assets/brand/deskbloom_tray.png"
+            "../../../assets/brand/icons/32.png"
         )))
         .read_info()?;
         let mut bytes = vec![0; reader.output_buffer_size().context("Invalid tray icon")?];
         let info = reader.next_frame(&mut bytes)?;
+        // The supplied icon has no transparency.
+        if info.color_type == png::ColorType::Rgb {
+            bytes = bytes
+                .chunks_exact(3)
+                .flat_map(|pixel| [pixel[0], pixel[1], pixel[2], 255])
+                .collect();
+        }
         let icon = Icon::from_rgba(bytes, info.width, info.height)?;
         let icon = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
@@ -917,6 +925,7 @@ impl Daemon {
                 displays: self.display_list.clone(),
                 telemetry,
                 startup: self.startup,
+                engine: deskbloom_shared::updater::CURRENT_VERSION.to_owned(),
             },
             message,
             error,
@@ -1108,6 +1117,10 @@ impl Daemon {
             }
             Command::SetAutoUpdate(value) => {
                 config.auto_update = value;
+                None
+            }
+            Command::SetWinterEffects(value) => {
+                config.winter_effects = value;
                 None
             }
             Command::SetStartup(value) => {

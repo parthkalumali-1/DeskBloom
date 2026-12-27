@@ -212,6 +212,15 @@ pub fn cleanup_old_updates() {
     }
 }
 
+/// Whether an engine version is older than this build. Engines that do not
+/// report one are older; a version that cannot be read is left alone.
+pub fn is_older(engine: &str) -> bool {
+    engine.is_empty()
+        || Version::parse(engine)
+            .zip(Version::parse(CURRENT_VERSION))
+            .is_some_and(|(engine, current)| engine < current)
+}
+
 pub fn recently_failed(version: &str) -> bool {
     let Ok(path) = updates_dir().map(|d| d.join("state.json")) else {
         return false;
