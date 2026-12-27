@@ -141,6 +141,13 @@ foreach ($match in [regex]::Matches($manifest, 'Assets\\[^"<]+\.png')) {
     }
 }
 
+# Partner Center also looks for the files under the exact names in the manifest.
+# They are added after the index is made, so Windows still picks the scaled icons.
+foreach ($match in [regex]::Matches($manifest, 'Assets\\[^"<]+\.png')) {
+    $plain = Join-Path $packageStage $match.Value
+    Copy-Item -LiteralPath ($plain -replace '\.png$', '.scale-100.png') -Destination $plain -Force
+}
+
 if (Test-Path -LiteralPath $packagePath) {
     Remove-Item -LiteralPath $packagePath -Force
 }
@@ -177,6 +184,11 @@ foreach ($program in @('deskbloom-studio.exe', 'deskbloom-daemon.exe')) {
     $built = (Get-Item -LiteralPath (Join-Path $verifyDir $program)).VersionInfo.ProductVersion
     if ($built -ne ($Version -replace '\.0$', '')) {
         throw "$program is version $built, not $Version."
+    }
+}
+foreach ($match in [regex]::Matches($manifest, 'Assets\\[^"<]+\.png')) {
+    if (-not (Test-Path -LiteralPath (Join-Path $verifyDir $match.Value) -PathType Leaf)) {
+        throw "The generated MSIX does not contain $($match.Value)."
     }
 }
 $media = @(Get-ChildItem -LiteralPath $verifyDir -Recurse -File | Where-Object { $_.Extension -in '.mp4', '.webm', '.mkv' })
