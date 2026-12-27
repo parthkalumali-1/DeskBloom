@@ -24,7 +24,7 @@ use std::{
 
 use deskbloom_shared::{
     Command, Config, Reply, Snapshot, Wallpaper, append_log, config_dir, dpi_awareness,
-    is_packaged, reactive::Effects, send, updater, validate_thumbnail_path,
+    is_packaged, lock_name, reactive::Effects, send, updater, validate_thumbnail_path,
 };
 use eframe::egui::{
     self, Align2, Color32, Context, Image, Rect, Stroke, StrokeKind, Ui, Vec2, ViewportCommand,
@@ -38,8 +38,9 @@ use windows::Win32::{
         DwmSetWindowAttribute,
     },
     System::Threading::{
-        CreateMutexW, GetCurrentProcessId, OpenProcess, PROCESS_NAME_WIN32,
+        CreateMutexW, GetCurrentProcessId, OpenMutexW, OpenProcess, PROCESS_NAME_WIN32,
         PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, ReleaseMutex,
+        SYNCHRONIZATION_SYNCHRONIZE,
     },
     UI::{
         Shell::ShellExecuteW,
@@ -49,7 +50,7 @@ use windows::Win32::{
         },
     },
 };
-use windows::core::{BOOL, PCWSTR, PWSTR, w};
+use windows::core::{BOOL, HSTRING, PCWSTR, PWSTR, w};
 
 use style::{MUTED, TEXT, Tone, button, child, icon, rect, text};
 
@@ -209,7 +210,9 @@ fn select_best_adapter(
 fn launch() -> eframe::Result {
     let force_opaque = std::env::args().any(|arg| arg == "--opaque");
     // The daemon and Studio use separate singleton mutexes.
-    let mutex = match unsafe { CreateMutexW(None, true, w!("Local\\DeskBloomStudio")) } {
+    let lock =
+        HSTRING::from(lock_name("Studio").unwrap_or_else(|_| "Local\\DeskBloomStudio".into()));
+    let mutex = match unsafe { CreateMutexW(None, true, &lock) } {
         Ok(handle) => handle,
         Err(error) => {
             eprintln!("Could not enforce one Studio window: {error}");
@@ -1280,6 +1283,7 @@ fn connection(
     fast_status: &AtomicBool,
 ) {
     let mut first = true;
+    let mut replaced = false;
     let mut poll_at = Instant::now();
     let mut restart_at = Instant::now();
     loop {
@@ -1299,36 +1303,29 @@ fn connection(
         };
         let importing = matches!(command, Command::Import(_));
         let mut reply = send(&command);
+        // An engine still running from before an update ignores newer commands,
+        // so Studio brings its own. Tried once, so two copies cannot take turns.
+        if !replaced
+            && let Ok(found) = &reply
+            && found.snapshot.engine_is_older()
+        {
+            replaced = true;
+            append_log(
+                "studio.log",
+                "INFO",
+                &format!("Replacing an older engine ({:?})", found.snapshot.engine),
+            );
+            if stop_engine() {
+                restart_at = Instant::now();
+                reply = start_and_send(&command);
+            }
+        }
         // Restart the daemon whenever it is unreachable, not just once, so a
         // crashed wallpaper engine comes back on its own. Cooldown prevents
         // process-spawn spam while it is starting up.
         if reply.is_err() && (first || restart_at.elapsed() >= Duration::from_secs(5)) {
             restart_at = Instant::now();
-            reply = start_daemon().and_then(|mut child| {
-                let until = Instant::now() + Duration::from_secs(8);
-                loop {
-                    match send(&Command::Status) {
-                        Ok(status) => {
-                            if matches!(command, Command::Status) {
-                                break Ok(status);
-                            }
-                            break send(&command);
-                        }
-                        Err(_) => {
-                            if let Ok(Some(exit)) = child.try_wait() {
-                                let detail = last_daemon_log()
-                                    .map(|line| format!(": {line}"))
-                                    .unwrap_or_default();
-                                anyhow::bail!("Wallpaper daemon exited ({exit}){detail}");
-                            }
-                            if Instant::now() >= until {
-                                anyhow::bail!("Timed out waiting for the wallpaper daemon.");
-                            }
-                            thread::sleep(Duration::from_millis(150));
-                        }
-                    }
-                }
-            });
+            reply = start_and_send(&command);
         }
         first = false;
         if replies.send((importing, reply)).is_err() {
@@ -1336,6 +1333,59 @@ fn connection(
         }
         ctx.request_repaint();
     }
+}
+
+/// Start the engine beside Studio and send the command once it answers.
+fn start_and_send(command: &Command) -> anyhow::Result<Reply> {
+    let mut child = start_daemon()?;
+    let until = Instant::now() + Duration::from_secs(8);
+    loop {
+        match send(&Command::Status) {
+            Ok(status) => {
+                if matches!(command, Command::Status) {
+                    return Ok(status);
+                }
+                return send(command);
+            }
+            Err(_) => {
+                if let Ok(Some(exit)) = child.try_wait() {
+                    let detail = last_daemon_log()
+                        .map(|line| format!(": {line}"))
+                        .unwrap_or_default();
+                    anyhow::bail!("Wallpaper daemon exited ({exit}){detail}");
+                }
+                if Instant::now() >= until {
+                    anyhow::bail!("Timed out waiting for the wallpaper daemon.");
+                }
+                thread::sleep(Duration::from_millis(150));
+            }
+        }
+    }
+}
+
+/// Ask the running engine to close, and wait until its lock is free.
+fn stop_engine() -> bool {
+    let Ok(lock) = lock_name("Daemon").map(HSTRING::from) else {
+        return false;
+    };
+    let started = Instant::now();
+    let mut asked: Option<Instant> = None;
+    while started.elapsed() < Duration::from_secs(8) {
+        // A busy engine can miss the request, so repeat it.
+        if asked.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
+            let _ = send(&Command::Exit);
+            asked = Some(Instant::now());
+        }
+        // SAFETY: Only checks that the lock exists; the handle is closed at once.
+        match unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, &lock) } {
+            Ok(handle) => {
+                let _ = unsafe { CloseHandle(handle) };
+            }
+            Err(_) => return true,
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    false
 }
 
 fn start_daemon() -> anyhow::Result<Child> {

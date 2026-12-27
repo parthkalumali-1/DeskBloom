@@ -55,7 +55,7 @@ use windows::Win32::{
         WindowsAndMessaging::*,
     },
 };
-use windows::core::w;
+use windows::core::HSTRING;
 
 const HOTKEY: i32 = 1;
 
@@ -114,8 +114,9 @@ fn run() -> Result<()> {
     }
     // Enforce a single daemon instance cleanly so logon + Studio launches never race on the pipe.
     // SAFETY: Creates or opens a per-session named mutex for the daemon lifetime.
-    let mutex = unsafe { CreateMutexW(None, true, w!("Local\\DeskBloomDaemon")) }
-        .context("Create DeskBloom daemon singleton")?;
+    let lock = HSTRING::from(deskbloom_shared::lock_name("Daemon")?);
+    let mutex =
+        unsafe { CreateMutexW(None, true, &lock) }.context("Create DeskBloom daemon singleton")?;
     struct MutexGuard(windows::Win32::Foundation::HANDLE);
     impl Drop for MutexGuard {
         fn drop(&mut self) {
@@ -924,6 +925,7 @@ impl Daemon {
                 displays: self.display_list.clone(),
                 telemetry,
                 startup: self.startup,
+                engine: deskbloom_shared::updater::CURRENT_VERSION.to_owned(),
             },
             message,
             error,

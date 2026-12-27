@@ -1105,6 +1105,17 @@ pub struct Snapshot {
     pub displays: Vec<Display>,
     pub telemetry: Telemetry,
     pub startup: bool,
+    /// Version of the engine that answered; empty before 0.1.25.
+    #[serde(default)]
+    pub engine: String,
+}
+
+impl Snapshot {
+    /// An engine left running from an older version drops commands it does not
+    /// know, so newer settings such as the winter effects would do nothing.
+    pub fn engine_is_older(&self) -> bool {
+        updater::is_older(&self.engine)
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -1157,6 +1168,17 @@ fn pipe_name() -> Result<String> {
         bail!("Invalid DESKBLOOM_PIPE_NAME");
     }
     Ok(name)
+}
+
+/// Name of the lock that keeps one engine ("Daemon") or one Studio running for
+/// each pipe, so a test copy with its own pipe can run beside the installed app.
+pub fn lock_name(app: &str) -> Result<String> {
+    let pipe = pipe_name()?;
+    Ok(if pipe == PIPE_NAME {
+        format!("Local\\DeskBloom{app}")
+    } else {
+        format!("Local\\DeskBloom{app}-{pipe}")
+    })
 }
 
 pub fn listen() -> Result<interprocess::local_socket::Listener> {
@@ -1234,6 +1256,20 @@ mod tests {
         let ok = validate_local_file(tmp.path(), Some(1024)).unwrap();
         assert!(ok.is_file());
         assert!(validate_local_file(tmp.path(), Some(1)).is_err());
+    }
+
+    #[test]
+    fn replies_from_older_engines_are_recognised() {
+        let mut reply = serde_json::to_value(Snapshot::default()).unwrap();
+        reply.as_object_mut().unwrap().remove("engine");
+        let mut snapshot: Snapshot = serde_json::from_value(reply).unwrap();
+        assert!(snapshot.engine_is_older());
+        for (engine, older) in [("0.1.9", true), ("99.0.0", false), ("newer?", false)] {
+            snapshot.engine = engine.to_owned();
+            assert_eq!(snapshot.engine_is_older(), older, "{engine}");
+        }
+        snapshot.engine = updater::CURRENT_VERSION.to_owned();
+        assert!(!snapshot.engine_is_older());
     }
 
     #[test]
